@@ -1958,14 +1958,31 @@ impl App {
                 choice.preview = Some(self.display_text(preview).into_owned());
             }
         }
+        // A loading view for a DIFFERENT generation replaces the old request's
+        // streaming prose: stale chunks from the previous
+        // (cancelled/regenerated) generation must never bleed into the new
+        // one's panel. `push_writer_chunk` already ignores late chunks, but
+        // the accumulated buffer needs the reset too. Captured before the
+        // assignment — after it, the old view is gone.
+        let previous_loading_id = self
+            .view
+            .loading
+            .as_ref()
+            .map(|loading| loading.generation_id);
         self.view = view;
-        if self.view.loading.is_some() {
-            if self.generation_start_time.is_none() {
-                self.generation_start_time = Some(std::time::Instant::now());
+        match self.view.loading.as_ref() {
+            Some(loading) => {
+                if self.generation_start_time.is_none() {
+                    self.generation_start_time = Some(std::time::Instant::now());
+                }
+                if Some(loading.generation_id) != previous_loading_id {
+                    self.streaming_narration = None;
+                }
             }
-        } else {
-            self.generation_start_time = None;
-            self.streaming_narration = None;
+            None => {
+                self.generation_start_time = None;
+                self.streaming_narration = None;
+            }
         }
         // Once a later turn is committed, follow the newest scene at the
         // bottom of the chronological stack. `u16::MAX` is intentionally a
@@ -5325,6 +5342,7 @@ mod tests {
                 ..Default::default()
             },
             generation_id: Uuid::new_v4(),
+            narration_source_en: None,
         }
     }
 
@@ -5527,6 +5545,7 @@ mod tests {
                 choices: Vec::new(),
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: Uuid::new_v4(),
+                narration_source_en: None,
             }
         }
 
@@ -5591,6 +5610,7 @@ mod tests {
                 choices: Vec::new(),
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: Uuid::new_v4(),
+                narration_source_en: None,
             },
             story_model::HistoryEntry {
                 id: Uuid::new_v4(),
@@ -5602,6 +5622,7 @@ mod tests {
                 choices: Vec::new(),
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: Uuid::new_v4(),
+                narration_source_en: None,
             },
         ];
 
@@ -5635,6 +5656,7 @@ mod tests {
                 choices: Vec::new(),
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: g1,
+                narration_source_en: None,
             },
             story_model::HistoryEntry {
                 id: Uuid::new_v4(),
@@ -5646,6 +5668,7 @@ mod tests {
                 choices: Vec::new(),
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: g2,
+                narration_source_en: None,
             },
         ];
 

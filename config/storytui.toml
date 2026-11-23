@@ -8,6 +8,9 @@ save_dir = "saves"
 # 폴백(FallbackToSinglePass)이 켜져 있어, true여도 Director 실패 시 막히진 않습니다.
 use_director_writer = false
 
+# EN 생성 후 한국어 번역 (번역 전용 모델은 [provider]의 translation_model)
+# narration_language = "en-translate"
+
 [player]
 # 로컬 이름과 persona도 필요하면 storytui.local.toml에서 설정합니다.
 name = ""
@@ -25,6 +28,11 @@ name = "omlx-local"
 base_url = "http://127.0.0.1:8000"
 chat_path = "/v1/chat/completions"
 health_path = "/health"
+# EN-first narration pipeline: dedicated model for the Korean translation
+# pass. Unset uses the primary model for translation too. The narration model
+# writes the scene in English and a separate request translates it, so a weak
+# local model can be paired with a stronger translator.
+# translation_model = "번역-전용-모델-ID"    # 실제 모델 ID는 storytui.local.toml에
 # OMLX requires an API key for authenticated API routes. The value is read
 # from this environment variable and is never written to diagnostics/saves.
 # Authentication is optional. For an authenticated server, set either

@@ -1055,12 +1055,16 @@ fn render_choice_panel(
         .title(Span::styled(title_text, crate::theme::Styles::title()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let lines = if view.loading.is_some() {
+    let lines = if let Some(ref loading) = view.loading {
         // Infer the active stage from the Writer stream: once prose chunks
-        // arrive we are in the writing stage, otherwise the Director is still
-        // planning (or a single-pass generation is running).
+        // arrive we are in the writing stage. Otherwise defer to the engine's
+        // stage label (`loading.message_ko` — e.g. "번역 중..." / "원고 생성
+        // 중..." / "장면 기획 중..." from `build_view`), falling back to the
+        // Director-planning label for views that carry no message.
         let stage_label = if streaming_narration.is_some() {
             "본문 작성 중..."
+        } else if !loading.message_ko.is_empty() {
+            loading.message_ko.as_str()
         } else {
             "장면 기획 중..."
         };

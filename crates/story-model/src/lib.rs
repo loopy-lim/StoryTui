@@ -80,7 +80,7 @@ pub use pack::{
 pub use patch::StatePatch;
 pub use provider_dto::{
     ChatMessage, GeneratedTurnDraft, ProviderCapabilities, ProviderError, ProviderHealth,
-    TurnRequest,
+    TranslationRequest, TranslationResult, TurnRequest,
 };
 pub use rules::{
     DEFAULT_DELTA_MAX, DEFAULT_DELTA_MIN, DEFAULT_STAT_MAX, DEFAULT_STAT_MIN, DeltaLimits,

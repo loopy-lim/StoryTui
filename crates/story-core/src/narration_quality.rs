@@ -83,8 +83,11 @@ impl NarrationQualityReport {
         })
     }
 
-    /// Concise repair instructions suitable for the provider prompt.
-    pub fn repair_instructions(&self) -> String {
+    /// Concise repair instructions suitable for the provider prompt. When
+    /// `en_narration` is set (EN-first session), one extra line demands the
+    /// rewrite itself in English — the repaired draft re-enters the
+    /// translation pipeline before any gate re-runs.
+    pub fn repair_instructions(&self, en_narration: bool) -> String {
         let mut lines = Vec::new();
         for issue in &self.issues {
             match issue {
@@ -117,6 +120,9 @@ impl NarrationQualityReport {
                         .to_string(),
                 ),
             }
+        }
+        if en_narration {
+            lines.push("narration 필드는 영어로 다시 쓴다.".to_string());
         }
         lines.join("\n- ")
     }
@@ -172,8 +178,7 @@ pub fn assess_narration(
             }
             let hit = candidate_dialogue.iter().any(|candidate_line| {
                 previous_dialogue.iter().any(|previous_line| {
-                    candidate_line == previous_line
-                        || highly_similar(candidate_line, previous_line)
+                    candidate_line == previous_line || highly_similar(candidate_line, previous_line)
                 })
             });
             if hit {
@@ -294,9 +299,7 @@ fn beats_in_span(span: &str) -> Vec<&'static str> {
     }
 
     // answer_trap — 정해\s*두고|확인하고\s*싶|시험하
-    if compact.contains("정해두고")
-        || compact.contains("확인하고싶")
-        || span.contains("시험하")
+    if compact.contains("정해두고") || compact.contains("확인하고싶") || span.contains("시험하")
     {
         found.push("answer_trap");
     }
@@ -747,6 +750,7 @@ mod tests {
             choices: Vec::new(),
             applied_patch: StatePatch::default(),
             generation_id: story_model::uuid::Uuid::new_v4(),
+            narration_source_en: None,
         }
     }
 
@@ -1241,7 +1245,7 @@ mod tests {
             report.blocks_commit_after_repair(),
             "RepeatedQuestionBeat must block commit after repair"
         );
-        let instructions = report.repair_instructions();
+        let instructions = report.repair_instructions(false);
         assert!(
             instructions.contains("why_contact") && instructions.contains("전진"),
             "repair text must name the beat and push forward: {instructions}"
@@ -1256,7 +1260,8 @@ mod tests {
             1,
             "유나: \"왜 나를 불렀어? 오늘 갑자기 만나자고 한 이유가 뭐야?\"",
         ));
-        let disclosure = "유나: \"사실 어머니 병간호 때문에 서울에 남아 있었어. 그때는 말할 수 없었어.\"";
+        let disclosure =
+            "유나: \"사실 어머니 병간호 때문에 서울에 남아 있었어. 그때는 말할 수 없었어.\"";
         assert!(
             classify_question_beats(disclosure).is_empty(),
             "disclosure must not carry the why_contact beat: {:?}",

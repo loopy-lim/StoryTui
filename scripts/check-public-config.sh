@@ -20,7 +20,7 @@ case "$scan_mode" in
     ;;
 esac
 
-if rg -n '^[[:space:]]*(director_model|choice_model|writer_model|model)[[:space:]]*=' \
+if rg -n '^[[:space:]]*(director_model|choice_model|writer_model|translation_model|model)[[:space:]]*=' \
   <<<"$public_config"
 then
   echo "error: config/storytui.toml must not contain machine-local model assignments" >&2

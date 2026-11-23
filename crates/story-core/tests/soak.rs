@@ -289,6 +289,7 @@ fn scripted_draft(generation_id: Uuid, turn: u32) -> GeneratedTurnDraft {
             source_history_ids: vec![], // filled by the driver to the real id
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 

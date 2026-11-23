@@ -13,7 +13,8 @@ use std::time::Duration;
 use story_model::uuid::Uuid;
 use story_model::{
     ChatMessage, GeneratedTurnDraft, ProviderCapabilities, ProviderError, ProviderHealth,
-    StatePatch, TurnRequest, TurnSummary,
+    StatePatch, TokenUsage, TranslationRequest, TranslationResult, TurnRequest, TurnSummary,
+    WriterEvent,
 };
 use story_provider::{LlmProvider, MockProvider, MockResponse};
 use tokio_util::sync::CancellationToken;
@@ -57,6 +58,7 @@ fn draft_with_marker(marker: &str) -> GeneratedTurnDraft {
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 
@@ -65,6 +67,7 @@ fn mvp_caps() -> ProviderCapabilities {
         supports_structured_output: false,
         supports_director: false,
         supports_streaming: false,
+        supports_translation: false,
     }
 }
 
@@ -281,4 +284,97 @@ async fn mock_advertises_no_structured_output_by_default() {
     assert!(!p.capabilities().supports_structured_output);
     assert!(!p.capabilities().supports_director);
     assert!(!p.capabilities().supports_streaming);
+    assert!(!p.capabilities().supports_translation);
+}
+
+// ---------------------------------------------------------------------------
+// translation queue (EN-first narration pipeline)
+// ---------------------------------------------------------------------------
+
+fn translation_request() -> TranslationRequest {
+    TranslationRequest {
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: "The rain stopped.".to_string(),
+        }],
+        max_tokens: 512,
+    }
+}
+
+fn translation_with_marker(marker: &str) -> TranslationResult {
+    TranslationResult {
+        text: marker.to_string(),
+        usage: Some(TokenUsage {
+            prompt_tokens: 4,
+            completion_tokens: 2,
+            total_tokens: 6,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn translation_queue_drained_in_fifo_order() {
+    let p = MockProvider::new("mock")
+        .with_translation(translation_with_marker("비가 그쳤다."))
+        .with_translation(translation_with_marker("노란 우산이 멈춰 섰다."));
+    let r1 = p
+        .translate(translation_request(), CancellationToken::new())
+        .await
+        .unwrap();
+    let r2 = p
+        .translate(translation_request(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(r1.text, "비가 그쳤다.");
+    assert_eq!(r2.text, "노란 우산이 멈춰 섰다.");
+    assert_eq!(r1.usage.expect("usage").total_tokens, 6);
+}
+
+#[tokio::test]
+async fn empty_translation_queue_is_unsupported_capability() {
+    // Default mock: no scripted translations -> the trait-level contract
+    // ("this provider does not translate") fires, not a queue-exhausted error.
+    let p = MockProvider::new("mock");
+    let res = p
+        .translate(translation_request(), CancellationToken::new())
+        .await;
+    assert!(
+        matches!(res, Err(ProviderError::UnsupportedCapability(ref s)) if s == "translation"),
+        "{res:?}"
+    );
+
+    let (tx, _rx) = tokio::sync::mpsc::channel::<WriterEvent>(8);
+    let res = p
+        .translate_stream(translation_request(), tx, CancellationToken::new())
+        .await;
+    assert!(
+        matches!(res, Err(ProviderError::UnsupportedCapability(ref s)) if s == "translation_streaming"),
+        "{res:?}"
+    );
+}
+
+#[tokio::test]
+async fn translation_stream_surfaces_one_chunk_then_done() {
+    let p = MockProvider::new("mock").with_translation(translation_with_marker("비가 그쳤다."));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterEvent>(8);
+    let result = p
+        .translate_stream(translation_request(), tx, CancellationToken::new())
+        .await
+        .expect("scripted translation");
+
+    assert_eq!(result.text, "비가 그쳤다.");
+    let mut chunks = Vec::new();
+    let mut done = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            WriterEvent::Chunk { text } => chunks.push(text),
+            WriterEvent::Done { .. } => {
+                done = true;
+                break;
+            }
+            WriterEvent::Error { .. } => {}
+        }
+    }
+    assert_eq!(chunks, vec!["비가 그쳤다.".to_string()]);
+    assert!(done, "a terminal Done event must follow the chunk");
 }

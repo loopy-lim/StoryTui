@@ -226,6 +226,7 @@ fn fixture(reversed: bool) -> (StoryPack, GameState, Vec<HistoryEntry>) {
             choices: vec![],
             applied_patch: StatePatch::default(),
             generation_id: uuid::Uuid::nil(),
+            narration_source_en: None,
         },
         HistoryEntry {
             id: uuid::Uuid::nil(),
@@ -237,6 +238,7 @@ fn fixture(reversed: bool) -> (StoryPack, GameState, Vec<HistoryEntry>) {
             choices: vec![],
             applied_patch: StatePatch::default(),
             generation_id: uuid::Uuid::nil(),
+            narration_source_en: None,
         },
     ];
 
@@ -280,7 +282,14 @@ fn selected_numbered_choice_is_included_in_next_prompt() {
         hidden_requirements: vec![],
         preview: None,
     };
-    let bundle = build_prompt_with_choice(&pack, &state, &recent, None, Some(&choice));
+    let bundle = build_prompt_with_choice(
+        &pack,
+        &state,
+        &recent,
+        None,
+        Some(&choice),
+        story_core::NarrationLanguage::Ko,
+    );
     assert!(bundle.user.contains("# Player selected choice"));
     assert!(bundle.user.contains("label: 왜 떠났는지 조심스럽게 묻는다"));
     assert!(bundle.user.contains("intent: 유나의 부재 이유를 묻는다"));
@@ -439,6 +448,7 @@ fn recap_history_entry(turn: u32, narration: &str) -> HistoryEntry {
         choices: vec![],
         applied_patch: StatePatch::default(),
         generation_id: uuid::Uuid::nil(),
+        narration_source_en: None,
     }
 }
 

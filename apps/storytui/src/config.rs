@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use story_core::NarrationLanguage;
 use story_provider::ProviderConfig;
 use story_tts::TtsConfig;
 
@@ -39,6 +40,13 @@ pub struct FileConfig {
     /// `user-settings.toml` and overrides this base value.
     #[serde(default)]
     pub use_director_writer: bool,
+    /// Narration pipeline language (EN-first feature): `"ko"` (default) keeps
+    /// native Korean single-pass narration; `"en-translate"` narrates in
+    /// English and runs a separate Korean translation pass before anything
+    /// commits. TOML-only knob — session-only on the engine, re-applied by
+    /// the host after every restore/new game (no user-settings override).
+    #[serde(default)]
+    pub narration_language: Option<NarrationLanguage>,
 }
 
 /// Player identity injected into the model prompt for this local session.
@@ -513,6 +521,7 @@ impl Default for FileConfig {
             save_dir: default_save_dir(),
             player: PlayerProfile::default(),
             use_director_writer: false,
+            narration_language: None,
         }
     }
 }
@@ -565,6 +574,11 @@ pub struct RuntimeConfig {
     pub save_dir: PathBuf,
     pub player: PlayerProfile,
     pub use_director_writer: bool,
+    /// Resolved narration pipeline language (defaults to
+    /// [`NarrationLanguage::Ko`] when the TOML omits the knob). The host
+    /// re-applies it onto every fresh/restored `EngineState`, exactly like
+    /// [`Self::use_director_writer`].
+    pub narration_language: NarrationLanguage,
     pub pack_dir: PathBuf,
     pub source_path: Option<PathBuf>,
 }
@@ -878,6 +892,7 @@ pub fn load(cli: &CliOptions) -> Result<RuntimeConfig, String> {
         save_dir: file.save_dir,
         player: file.player,
         use_director_writer: file.use_director_writer,
+        narration_language: file.narration_language.unwrap_or_default(),
         pack_dir,
         source_path,
     })
@@ -896,6 +911,7 @@ mod tests {
         resolve_sampling, sampling_style_label, save_user_settings, user_settings_path,
     };
     use std::collections::BTreeMap;
+    use story_core::NarrationLanguage;
 
     fn test_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1393,6 +1409,32 @@ mod tests {
             config.player.persona.as_deref(),
             Some("말수가 적고 관찰력이 좋다")
         );
+    }
+
+    #[test]
+    fn narration_language_parses_both_values_and_defaults_to_ko() {
+        // Absent knob: the file-level default is None → the runtime resolves
+        // the native Korean pipeline.
+        let config: FileConfig = toml::from_str("[provider]\n").expect("config");
+        assert_eq!(config.narration_language, None);
+        assert_eq!(
+            config.narration_language.unwrap_or_default(),
+            NarrationLanguage::Ko
+        );
+
+        let config: FileConfig =
+            toml::from_str("narration_language = \"en-translate\"\n").expect("en-translate");
+        assert_eq!(
+            config.narration_language,
+            Some(NarrationLanguage::EnTranslate)
+        );
+
+        let config: FileConfig = toml::from_str("narration_language = \"ko\"\n").expect("ko");
+        assert_eq!(config.narration_language, Some(NarrationLanguage::Ko));
+
+        // An unrecognized value is a hard parse error, not a silent default:
+        // the operator asked for a pipeline this build does not have.
+        assert!(toml::from_str::<FileConfig>("narration_language = \"translate-en\"\n").is_err());
     }
 
     #[test]

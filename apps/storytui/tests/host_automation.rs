@@ -117,6 +117,7 @@ fn legal_draft() -> story_model::GeneratedTurnDraft {
             source_history_ids: Vec::new(),
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 
@@ -240,6 +241,7 @@ async fn session_for(provider_config: ProviderConfig) -> Session {
         save_dir: dir.clone(),
         player: PlayerProfile::default(),
         use_director_writer: false,
+        narration_language: story_core::NarrationLanguage::Ko,
         pack_dir: std::path::PathBuf::from("."),
         source_path: None,
     };
@@ -444,7 +446,7 @@ async fn generation_failure_autoretries_once_and_succeeds() {
     assert!(fired, "the due retry is fired");
 
     // The retried generation succeeds and the turn commits.
-    let message = next_generation(&mut session).await;
+    let message = next_non_chunk_message(&mut session).await;
     let _ = handle(&mut session, message).await;
     assert_eq!(session.app.view.status.turn, 1, "opening committed");
     assert!(session.app.view.error.is_none());
@@ -737,7 +739,7 @@ async fn writer_stage_failure_autoretries_once_and_commits() {
 
     let message = next_generation(&mut session).await;
     let _ = handle(&mut session, message).await; // retried Director Ok
-    let message = next_generation(&mut session).await;
+    let message = next_non_chunk_message(&mut session).await;
     let _ = handle(&mut session, message).await; // retried Writer Ok → commit
     assert_eq!(session.app.view.status.turn, 1, "opening committed");
     assert!(session.app.view.error.is_none());
@@ -988,6 +990,7 @@ async fn apply_resume_lands_in_the_restored_story_and_skips_home() {
         &mut resume,
         &mut session.images,
         false,
+        story_core::NarrationLanguage::Ko,
     );
     session.app.set_story_notice(Some(host::AUTO_RESUME_NOTICE));
 

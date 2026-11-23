@@ -14,7 +14,8 @@
 use async_trait::async_trait;
 use story_model::{
     DirectorPlan, DirectorRequest, GeneratedTurnDraft, ProviderCapabilities, ProviderError,
-    ProviderHealth, TurnRequest, WriterEvent, WriterFinish, WriterRequest,
+    ProviderHealth, TranslationRequest, TranslationResult, TurnRequest, WriterEvent, WriterFinish,
+    WriterRequest,
 };
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
@@ -107,6 +108,38 @@ pub trait LlmProvider: Send + Sync {
     ) -> Result<GeneratedTurnDraft, ProviderError> {
         Err(ProviderError::UnsupportedCapability(
             "turn_streaming".into(),
+        ))
+    }
+
+    /// Plain-prose translation (EN-first narration pipeline), non-streaming.
+    /// The engine authors the prompt; `req.messages` pass through verbatim and
+    /// the translated text is returned untouched (no game-contract parsing).
+    /// Real impl on [`crate::OpenAiCompatibleProvider`]; the default returns
+    /// [`ProviderError::UnsupportedCapability`] so providers that never
+    /// advertise `supports_translation` (e.g. [`crate::MockProvider`]) compile
+    /// unchanged — the engine handles the degradation gracefully.
+    async fn translate(
+        &self,
+        _req: TranslationRequest,
+        _cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        Err(ProviderError::UnsupportedCapability("translation".into()))
+    }
+
+    /// Streaming variant of [`Self::translate`]: `sink` receives
+    /// [`WriterEvent::Chunk`]s carrying the translated prose as each SSE delta
+    /// lands; the method returns the complete [`TranslationResult`] once
+    /// `[DONE]` is observed. Real impl on
+    /// [`crate::OpenAiCompatibleProvider`]; the default returns
+    /// [`ProviderError::UnsupportedCapability`].
+    async fn translate_stream(
+        &self,
+        _req: TranslationRequest,
+        _sink: Sender<WriterEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        Err(ProviderError::UnsupportedCapability(
+            "translation_streaming".into(),
         ))
     }
 }

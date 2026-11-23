@@ -542,6 +542,7 @@ async fn mock_draft_round_trips_through_parser() {
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     };
 
     let provider = MockProvider::new("mock").with(MockResponse::Draft(original.clone()));

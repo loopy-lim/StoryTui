@@ -125,7 +125,32 @@ pub fn valid_draft(generation_id: uuid::Uuid, affection_delta: i16) -> Generated
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     }
+}
+
+/// An [`crate::engine::EngineState`] for [`sample_pack`] with the EN-first
+/// narration pipeline armed: the model narrates in English and the engine
+/// intercepts every draft for the separate Korean translation pass
+/// ([`crate::engine::NarrationLanguage::EnTranslate`]). Mirrors how the host
+/// opts in (set right after construction).
+pub fn en_translate_engine_state(pack: &StoryPack) -> crate::engine::EngineState {
+    let mut state = crate::engine::EngineState::initial(pack);
+    state.narration_language = crate::engine::NarrationLanguage::EnTranslate;
+    state
+}
+
+/// A [`GeneratedTurnDraft`] shaped like an EN-first provider response: English
+/// narration, `narration_source_en` still `None` (the translation has not run),
+/// everything else identical to [`valid_draft`].
+pub fn valid_draft_en(
+    generation_id: uuid::Uuid,
+    affection_delta: i16,
+    narration_en: &str,
+) -> GeneratedTurnDraft {
+    let mut draft = valid_draft(generation_id, affection_delta);
+    draft.narration = narration_en.to_string();
+    draft
 }
 
 /// A minimal, all-defaults [`GameState`] for lorebook / prompt tests.
@@ -181,6 +206,7 @@ pub fn sample_history_entry(turn: u32, narration: &str) -> HistoryEntry {
         choices: Vec::new(),
         applied_patch: StatePatch::default(),
         generation_id: uuid::Uuid::nil(),
+        narration_source_en: None,
     }
 }
 

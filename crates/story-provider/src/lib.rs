@@ -34,5 +34,5 @@ pub use sse::{SseEvent, SseParser};
 // Convenient re-export of the boundary DTOs / error for downstream crates.
 pub use story_model::{
     ChatMessage, GeneratedTurnDraft, ProviderCapabilities, ProviderError, ProviderHealth,
-    TurnRequest,
+    TranslationRequest, TranslationResult, TurnRequest,
 };

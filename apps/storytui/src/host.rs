@@ -12,6 +12,7 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use story_core::NarrationLanguage;
 use story_core::engine::{EngineState, SideGenerationKind, build_view, reduce};
 use story_core::engine_cmd::{EngineCommand, EngineEffect};
 use story_model::TruncationStatus;
@@ -70,6 +71,16 @@ pub enum HostMessage {
         model: String,
         result: Result<story_model::WriterFinish, ProviderError>,
     },
+    /// (EN-first pipeline) The Korean translation pass for a stashed EN draft
+    /// finished. `Ok` carries the translated prose for
+    /// [`EngineCommand::AcceptTranslation`]; `Err` degrades the turn through
+    /// [`EngineCommand::TranslationFailed`] (the English narration commits
+    /// as-is — the player is never blocked on a translator outage).
+    Translation {
+        generation_id: story_model::uuid::Uuid,
+        model: String,
+        result: Result<story_model::TranslationResult, ProviderError>,
+    },
     WriterChunk {
         generation_id: story_model::uuid::Uuid,
         text: String,
@@ -91,6 +102,9 @@ pub const AUTO_RETRY_NOTICE: &str = "자동 재시도…(1/1)";
 pub const MANUAL_CONTINUE_NOTICE: &str = "잘림 — w로 이어쓰기";
 pub const CONTINUE_BADGE: &str = "✎ 이어씀";
 pub const EMPTY_SIDE_NOTICE: &str = "빈 결과 — 다시 시도";
+/// Translation pass failed and the engine committed the English original
+/// (graceful degradation): tell the player why the prose turned English.
+pub const TRANSLATION_DEGRADED_NOTICE: &str = "번역에 실패해 영어 원문으로 표시했어요";
 
 /// Per-turn automation budget (AC-3/5/6/8): every automatic model re-call —
 /// generation retry, truncation continue, side-command re-dispatch — happens
@@ -197,9 +211,11 @@ pub fn apply_resume(
     resume_engine: &mut Option<EngineState>,
     scene_images: &mut SceneImageStores,
     use_director_writer: bool,
+    narration_language: NarrationLanguage,
 ) {
     if let Some(mut restored) = resume_engine.take() {
         restored.use_director_writer = use_director_writer;
+        restored.narration_language = narration_language;
         *engine = restored;
         app.set_view(build_view(engine, pack, None, None));
         saves::refresh_app_lists(app, engine, pack);
@@ -431,8 +447,19 @@ pub async fn run(config: RuntimeConfig) -> Result<(), String> {
     let mut resume_engine = saves::restore_autosave(&save_store, &pack);
     let mut engine = EngineState::initial(&pack);
     engine.use_director_writer = config.use_director_writer;
+    engine.narration_language = config.narration_language;
     if let Some(restored) = resume_engine.as_mut() {
         restored.use_director_writer = config.use_director_writer;
+        restored.narration_language = config.narration_language;
+    }
+    // The 2-stage Director/Writer pipeline narrates Korean-native: it has no
+    // EN-first draft for the translation pass to localize, so the combined
+    // configuration degrades to the Korean path by design. Say so once at
+    // startup instead of leaving the mismatch to be discovered mid-session.
+    if config.use_director_writer && config.narration_language == NarrationLanguage::EnTranslate {
+        tracing::warn!(
+            "use_director_writer + en-translate: the 2-stage Director/Writer path stays Korean-native (no EN-first translation on that path)"
+        );
     }
     let mut scene_images = SceneImageStores::default();
     let mut app = App::new(build_view(&engine, &pack, None, None));
@@ -507,6 +534,7 @@ pub async fn run(config: RuntimeConfig) -> Result<(), String> {
             &mut resume_engine,
             &mut scene_images,
             config.use_director_writer,
+            config.narration_language,
         );
         app.set_story_notice(Some(AUTO_RESUME_NOTICE));
     } else {
@@ -776,7 +804,11 @@ pub async fn handle_host_message(
             };
             // The 이어씀 badge: an accept for a side-continue pending that
             // actually appended (the engine demotes Auto → ManualOnly only on
-            // a non-empty continuation).
+            // a non-empty continuation). In an EN-first session the accept may
+            // instead have stashed the draft for translation — the pending
+            // stays set — in which case the badge (and the manual-guide
+            // notice it suppresses) must wait for the Translation arm to
+            // resolve the continuation.
             let side_continue_accept = matches!(command, EngineCommand::AcceptGeneration { .. })
                 && engine
                     .pending
@@ -801,7 +833,8 @@ pub async fn handle_host_message(
                 // A committed turn refills the automation budget.
                 automation.reset_turn();
             }
-            if side_continue_accept && !app.view.empty_side_result {
+            let continue_appended = side_continue_accept && engine.pending.is_none();
+            if continue_appended && !app.view.empty_side_result {
                 app.set_story_notice(Some(CONTINUE_BADGE));
             }
             post_accept_automation(
@@ -818,7 +851,7 @@ pub async fn handle_host_message(
                 automation,
                 // The badge above is the fresher surface for a manual or
                 // automatic continue that just appended.
-                !side_continue_accept,
+                !continue_appended,
             )
             .await?;
         }
@@ -961,6 +994,114 @@ pub async fn handle_host_message(
                 cancellation,
                 automation,
                 true,
+            )
+            .await?;
+        }
+        HostMessage::Translation {
+            generation_id,
+            model,
+            result,
+        } => {
+            // Player cancellation is a decision, not a failure: the engine
+            // already restored via the cancel path, so record no diagnostics
+            // and dispatch no degradation for it.
+            if matches!(result, Err(ProviderError::Cancelled)) {
+                return Ok(true);
+            }
+            // No automatic retry here by design: a failed translation is
+            // graceful degradation (the engine commits the English narration
+            // and audits it), not a lost turn — re-running it would double
+            // the latency for prose the player already has.
+            let command = match result {
+                Ok(translated) => {
+                    // The committed prose is the translator's output, so the
+                    // per-turn header records the translation model and the
+                    // full EN+translate wall time (the stopwatch started at
+                    // the turn request).
+                    app.record_generation_model(generation_id, model);
+                    app.record_generation_duration(generation_id);
+                    EngineCommand::AcceptTranslation {
+                        generation_id,
+                        text: translated.text,
+                    }
+                }
+                Err(error) => {
+                    diagnostics::record_provider_failure(&config.save_dir, generation_id, &error);
+                    tracing::warn!(
+                        %generation_id,
+                        stage = provider_failure_stage(&error),
+                        %error,
+                        "translation pass failed; committing the English narration as-is"
+                    );
+                    EngineCommand::TranslationFailed {
+                        generation_id,
+                        reason: error.to_string(),
+                    }
+                }
+            };
+            // Same post-accept bookkeeping as the Generation arm — with the
+            // side check matched against THIS callback's generation id (a
+            // stray translation must not borrow another pending's side kind)
+            // and covering the degraded TranslationFailed commit too: either
+            // callback can resolve a stashed side-continue, and only an
+            // actual append (pending cleared) earns the 이어씀 badge.
+            let side_continue_pending = engine.pending.as_ref().is_some_and(|pending| {
+                pending.generation_id == generation_id
+                    && pending.side_kind == Some(SideGenerationKind::Continue)
+            });
+            // A stale failure (late callback after cancel/replace) holds no
+            // stash for this generation: the dispatch is an identity discard
+            // and must not raise the degradation notice.
+            let translation_held = engine.pending.as_ref().is_some_and(|pending| {
+                pending.generation_id == generation_id && pending.awaiting_translation.is_some()
+            });
+            let degraded = matches!(command, EngineCommand::TranslationFailed { .. });
+            let previous_turn = app.view.status.turn;
+            dispatch(
+                command,
+                engine,
+                app,
+                pack,
+                provider,
+                config,
+                save_store,
+                tts,
+                scene_images,
+                tx,
+                cancellation,
+            )
+            .await?;
+            if app.view.status.turn > previous_turn {
+                automation.reset_turn();
+            }
+            let continue_appended = side_continue_pending && engine.pending.is_none();
+            if continue_appended && !app.view.empty_side_result {
+                app.set_story_notice(Some(CONTINUE_BADGE));
+            }
+            if degraded && translation_held && engine.pending.is_none() && app.view.error.is_none()
+            {
+                // Non-blocking degradation notice (same surface as the badge):
+                // the turn is playable, but the player should know why the
+                // prose just turned English. Skipped when the degraded draft
+                // routed into a narration repair or surfaced an error —
+                // those paths get their own surfaces.
+                app.set_story_notice(Some(TRANSLATION_DEGRADED_NOTICE));
+            }
+            post_accept_automation(
+                engine,
+                app,
+                pack,
+                provider,
+                config,
+                save_store,
+                tts,
+                scene_images,
+                tx,
+                cancellation,
+                automation,
+                // The badge above is the fresher surface for a continue that
+                // just appended (translated or degraded).
+                !continue_appended,
             )
             .await?;
         }
@@ -1165,6 +1306,7 @@ fn swap_pack(
     settings::apply_prompt_overlays(&mut pack.prompts.system, player, author_note);
     *engine = EngineState::initial(pack);
     engine.use_director_writer = config.use_director_writer;
+    engine.narration_language = config.narration_language;
     *resume_engine = None;
     // Paired clear: the app's encoded images and this store must reset
     // together or the previous pack's images survive the switch.
@@ -1510,6 +1652,7 @@ async fn handle_ui_requests(
                 }
                 let mut new_engine = EngineState::initial(pack);
                 new_engine.use_director_writer = config.use_director_writer;
+                new_engine.narration_language = config.narration_language;
                 *engine = new_engine;
                 app.set_view(build_view(engine, pack, None, None));
                 saves::refresh_app_lists(app, engine, pack);
@@ -1541,6 +1684,7 @@ async fn handle_ui_requests(
                     resume_engine,
                     scene_images,
                     config.use_director_writer,
+                    config.narration_language,
                 );
             }
             HomeRequest::PickPack => {
@@ -1885,6 +2029,7 @@ async fn handle_ui_requests(
             pack,
             save_store,
             config.use_director_writer,
+            config.narration_language,
             cancellation,
         );
         refresh_scene_images(app, pack, engine, scene_images);
@@ -1950,20 +2095,41 @@ where
     F: std::future::Future<Output = Result<T, ProviderError>>,
 {
     tokio::pin!(write);
-    loop {
+    // Once the provider drops its sink the channel is closed for good; keep
+    // polling `write` only. An unguarded `recv()` returning `None` on every
+    // loop would starve the write future (biased select) forever.
+    let mut events_open = true;
+    let result = loop {
         tokio::select! {
-            event = events_rx.recv() => match event {
+            biased;
+            event = events_rx.recv(), if events_open => match event {
                 Some(story_model::WriterEvent::Chunk { text }) => {
                     let _ = tx.send(HostMessage::WriterChunk { generation_id, text });
                 }
                 Some(story_model::WriterEvent::Error { detail }) => {
                     tracing::warn!(%generation_id, %detail, "writer stream soft error");
                 }
-                Some(story_model::WriterEvent::Done { .. }) | None => {}
+                Some(story_model::WriterEvent::Done { .. }) => {}
+                None => events_open = false,
             },
             result = &mut write => break result,
         }
+    };
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            story_model::WriterEvent::Chunk { text } => {
+                let _ = tx.send(HostMessage::WriterChunk {
+                    generation_id,
+                    text,
+                });
+            }
+            story_model::WriterEvent::Error { detail } => {
+                tracing::warn!(%generation_id, %detail, "writer stream soft error");
+            }
+            story_model::WriterEvent::Done { .. } => {}
+        }
     }
+    result
 }
 
 fn surface_recoverable_host_error(app: &mut App, context: &str, error: String) {
@@ -2071,15 +2237,6 @@ pub async fn dispatch(
                     request.model.clone()
                 };
                 capture_prompt_preview(app, &request.messages);
-                tracing::info!(
-                    %generation_id,
-                    %model,
-                    choice_refresh = is_choice_refresh,
-                    max_tokens = request.max_tokens,
-                    streaming = config.provider.stream_turns
-                        && provider.capabilities().supports_streaming,
-                    "invoking generation"
-                );
                 // MVP streaming path (issue #2): when enabled and the
                 // provider advertises SSE support, forward decoded narration
                 // chunks through the same WriterChunk → streaming_narration
@@ -2089,8 +2246,23 @@ pub async fn dispatch(
                 // best-effort — the completion message is identical either
                 // way (ADR-003: streaming render state lives in host/TUI,
                 // the engine is untouched).
-                let use_stream =
-                    config.provider.stream_turns && provider.capabilities().supports_streaming;
+                //
+                // EN-first sessions suppress this: the turn's English prose
+                // must never stream to the player (Korean-only display,
+                // option B) — the KOREAN translation pass streams instead
+                // (see the RequestTranslation arm), so the wait still shows
+                // progress.
+                let use_stream = config.provider.stream_turns
+                    && provider.capabilities().supports_streaming
+                    && engine.narration_language != NarrationLanguage::EnTranslate;
+                tracing::info!(
+                    %generation_id,
+                    %model,
+                    choice_refresh = is_choice_refresh,
+                    max_tokens = request.max_tokens,
+                    streaming = use_stream,
+                    "invoking generation"
+                );
                 tokio::spawn(async move {
                     let result = if use_stream {
                         let (events, events_rx) = tokio::sync::mpsc::channel(32);
@@ -2176,6 +2348,61 @@ pub async fn dispatch(
                     let result =
                         pump_writer_events(writer_events_rx, write, &tx, generation_id).await;
                     let _ = tx.send(HostMessage::Writer {
+                        generation_id,
+                        model,
+                        result,
+                    });
+                });
+            }
+            EngineEffect::RequestTranslation {
+                generation_id,
+                request,
+            } => {
+                // EN-first pipeline: the EN draft is stashed in the engine;
+                // this pass produces the Korean narration the player reads.
+                // The cancellation slot swaps to the translation request so
+                // Cancel maps to the in-flight pass (same contract as the
+                // generation arms). `TranslationRequest` carries no model
+                // field — the provider resolves the dedicated
+                // `translation_model` internally (falling back to the primary
+                // model), so the host only logs the effective name.
+                if let Some((_, token)) = cancellation.take() {
+                    token.cancel();
+                }
+                let token = CancellationToken::new();
+                *cancellation = Some((generation_id, token.clone()));
+                let tx = tx.clone();
+                let provider = Arc::clone(provider);
+                let model = config
+                    .provider
+                    .translation_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| provider.model_name().to_string());
+                let use_stream = config.provider.stream_turns
+                    && provider.capabilities().supports_translation
+                    && provider.capabilities().supports_streaming;
+                tracing::info!(
+                    %generation_id,
+                    %model,
+                    streaming = use_stream,
+                    "invoking translation pass"
+                );
+                tokio::spawn(async move {
+                    // Streaming translations reuse the WriterChunk →
+                    // streaming_narration chain: the Korean prose renders
+                    // incrementally while the translator writes (the English
+                    // turn above deliberately did not stream).
+                    let result = if use_stream {
+                        let (events, events_rx) = tokio::sync::mpsc::channel(32);
+                        let write = provider.translate_stream(request, events, token);
+                        pump_writer_events(events_rx, write, &tx, generation_id).await
+                    } else {
+                        provider.translate(request, token).await
+                    };
+                    let _ = tx.send(HostMessage::Translation {
                         generation_id,
                         model,
                         result,

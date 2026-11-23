@@ -40,6 +40,7 @@ pub fn builtin_provider_config() -> ProviderConfig {
         health_path: String::new(),
         models_path: String::new(),
         model: BUILTIN_DEFAULT_MODEL.to_string(),
+        translation_model: None,
         api_key_env: None,
         api_key_file: None,
         api_key: None,
@@ -155,6 +156,9 @@ impl crate::provider::LlmProvider for BuiltinStoryProvider {
             supports_structured_output: true,
             supports_director: true,
             supports_streaming: true,
+            // The offline engine keeps the trait defaults for translation
+            // (UnsupportedCapability); graceful degradation is engine-side.
+            supports_translation: false,
         }
     }
 
@@ -647,6 +651,7 @@ fn build_turn_draft(
         proposed_patch,
         summary,
         usage,
+        narration_source_en: None,
     }
 }
 

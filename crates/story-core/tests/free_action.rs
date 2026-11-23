@@ -128,6 +128,7 @@ fn valid_draft(generation_id: uuid::Uuid, affection_delta: i16) -> GeneratedTurn
         proposed_patch: patch,
         summary: empty_summary(),
         usage: None,
+        narration_source_en: None,
     }
 }
 
@@ -144,6 +145,7 @@ fn malformed_draft(generation_id: uuid::Uuid) -> GeneratedTurnDraft {
         proposed_patch: patch,
         summary: empty_summary(),
         usage: None,
+        narration_source_en: None,
     }
 }
 

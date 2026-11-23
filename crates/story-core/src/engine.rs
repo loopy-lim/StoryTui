@@ -85,6 +85,30 @@ pub fn commit_turn(
 // Engine state
 // ---------------------------------------------------------------------------
 
+/// Which pipeline produces the player-visible narration language.
+///
+/// `Ko` (default) asks the model for Korean narration directly. `EnTranslate`
+/// runs the EN-first pipeline: the model narrates in English, the engine
+/// intercepts the draft before commit ([`PendingGeneration::awaiting_translation`]),
+/// the host performs a separate translation pass, and the committed
+/// [`HistoryEntry`] keeps the Korean text in `narration` with the English
+/// source alongside in `narration_source_en`.
+///
+/// Session-only like [`EngineState::use_director_writer`]: set by the host
+/// (never flipped by the engine itself) and reset to the default on a fresh
+/// [`EngineState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NarrationLanguage {
+    /// Native Korean single-pass narration (MVP default).
+    #[default]
+    Ko,
+    /// English narration + separate Korean translation pass. Serializes as
+    /// `"en-translate"` (the host config's TOML value for this knob).
+    #[serde(rename = "en-translate")]
+    EnTranslate,
+}
+
 /// The engine's full state between commands. Plain data: no provider handle,
 /// no terminal handle. Cloning it is cheap enough for the test-driven slice;
 /// the host app keeps one `EngineState` and replaces it with each
@@ -130,6 +154,13 @@ pub struct EngineState {
     /// stays the default until a real 20-turn A/B gate proves the 2-stage path
     /// is at least as good. The flag is never flipped by the engine itself.
     pub use_director_writer: bool,
+    /// Narration pipeline language for the single-pass generation path
+    /// ([`NarrationLanguage`]). Defaults to [`NarrationLanguage::Ko`]; the host
+    /// opts into the EN-first pipeline by setting this after constructing or
+    /// restoring the state (same precedent as [`Self::use_director_writer`]).
+    /// Never flipped by the engine itself; not part of the save payload — a
+    /// resumed session re-applies the host's choice (M3).
+    pub narration_language: NarrationLanguage,
     /// Session lorebook override installed by
     /// [`EngineCommand::SetLorebookEntries`]. When `Some`, every subsequent
     /// prompt builds and matches against these entries instead of
@@ -179,8 +210,7 @@ pub struct EngineState {
     /// Last hard-fail [`crate::narration_quality::NarrationQualityReport`]
     /// retained for diagnostics after the repair budget is exhausted.
     /// Cleared on a successful normal-turn accept. Session memory only.
-    pub last_narration_quality:
-        Option<crate::narration_quality::NarrationQualityReport>,
+    pub last_narration_quality: Option<crate::narration_quality::NarrationQualityReport>,
 }
 
 /// A committed-state snapshot the player can rewind to via
@@ -232,6 +262,14 @@ pub struct PendingGeneration {
     /// only the rejected prose because its Director plan is already
     /// authoritative.
     pub narration_repair: Option<NarrationRepair>,
+    /// Present while an EN-first draft waits for its Korean translation
+    /// ([`NarrationLanguage::EnTranslate`] only). A phase marker exactly like
+    /// [`Self::narration_repair`]: the stashed draft plus the engine-authored
+    /// [`story_model::TranslationRequest`] the host should execute. Nothing
+    /// commits while this is set — the accept path re-runs once the host feeds
+    /// back [`EngineCommand::AcceptTranslation`] or
+    /// [`EngineCommand::TranslationFailed`].
+    pub awaiting_translation: Option<Box<AwaitingTranslation>>,
     /// `Some` only for the side-generation family
     /// ([`SideGenerationKind::Continue`] / [`SideGenerationKind::Suggest`] /
     /// [`SideGenerationKind::Scene`]). Side generations force the
@@ -259,6 +297,21 @@ pub enum NarrationRepair {
         rejected_narration: String,
         attempt: u8,
     },
+}
+
+/// The stashed EN-first draft plus the translation prompt the engine built for
+/// it. Carried on [`PendingGeneration::awaiting_translation`] between the
+/// interception and the host's translation callback. The request is authored
+/// once at interception time so the host executes exactly what the engine
+/// intended (proper-noun list frozen to the pre-choice state).
+#[derive(Clone, Debug)]
+pub struct AwaitingTranslation {
+    /// The untranslated draft (English narration, `narration_source_en` still
+    /// `None`). Restored verbatim by [`EngineCommand::AcceptTranslation`] /
+    /// [`EngineCommand::TranslationFailed`].
+    pub draft: GeneratedTurnDraft,
+    /// The engine-authored translation prompt for `draft.narration`.
+    pub request: story_model::TranslationRequest,
 }
 
 impl NarrationRepair {
@@ -335,6 +388,7 @@ impl EngineState {
             audit_tail: Vec::new(),
             autosave_on_accept: true,
             use_director_writer: false,
+            narration_language: NarrationLanguage::Ko,
             lorebook_override: None,
             suggested_action: None,
             variant_pool: BTreeMap::new(),
@@ -406,6 +460,7 @@ impl EngineState {
             audit_tail: payload.audit_tail,
             autosave_on_accept: true,
             use_director_writer: false,
+            narration_language: NarrationLanguage::Ko,
             lorebook_override: None,
             suggested_action: None,
             variant_pool: BTreeMap::new(),
@@ -459,6 +514,14 @@ pub fn reduce(
             }
         }
         EngineCommand::AcceptGeneration { draft } => reduce_accept(state, pack, *draft),
+        EngineCommand::AcceptTranslation {
+            generation_id,
+            text,
+        } => reduce_accept_translation(state, pack, generation_id, text),
+        EngineCommand::TranslationFailed {
+            generation_id,
+            reason,
+        } => reduce_translation_failed(state, pack, generation_id, reason),
         EngineCommand::ProviderFailed {
             generation_id,
             error,
@@ -608,6 +671,7 @@ fn reduce_start_new_game(state: &EngineState, pack: &StoryPack) -> Result<Transi
         choice_refresh_attempt: 0,
         choice_refresh_rejected: Vec::new(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: None,
         lorebook_activations: Vec::new(),
     };
@@ -648,7 +712,14 @@ fn reduce_start_new_game(state: &EngineState, pack: &StoryPack) -> Result<Transi
             EngineEffect::PublishView(Box::new(loading_view)),
         ]
     } else {
-        let request = build_turn_request(generation_id, pack, &next.game, None, None);
+        let request = build_turn_request(
+            generation_id,
+            pack,
+            &next.game,
+            None,
+            None,
+            next.narration_language,
+        );
         vec![
             EngineEffect::RequestGeneration {
                 generation_id,
@@ -699,6 +770,7 @@ fn reduce_submit_choice(
         choice_refresh_attempt: 0,
         choice_refresh_rejected: Vec::new(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: None,
         lorebook_activations: Vec::new(),
     };
@@ -708,6 +780,7 @@ fn reduce_submit_choice(
         &state.game,
         None,
         Some(selected_choice),
+        state.narration_language,
     );
 
     let mut next = clone_state(state);
@@ -762,10 +835,18 @@ fn reduce_submit_free_action(
         choice_refresh_attempt: 0,
         choice_refresh_rejected: Vec::new(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: None,
         lorebook_activations: Vec::new(),
     };
-    let request = build_turn_request(generation_id, pack, &state.game, Some(&action), None);
+    let request = build_turn_request(
+        generation_id,
+        pack,
+        &state.game,
+        Some(&action),
+        None,
+        state.narration_language,
+    );
 
     let mut next = clone_state(state);
     next.pending = Some(pending.clone());
@@ -814,6 +895,7 @@ fn reduce_regenerate(state: &EngineState, pack: &StoryPack) -> Transition {
         choice_refresh_attempt: if pending.choice_refresh { 1 } else { 0 },
         choice_refresh_rejected: pending.choice_refresh_rejected.clone(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: pending.side_kind,
         lorebook_activations: pending.lorebook_activations.clone(),
     };
@@ -834,7 +916,13 @@ fn reduce_regenerate(state: &EngineState, pack: &StoryPack) -> Transition {
         // as a full turn request.
         EngineEffect::RequestGeneration {
             generation_id,
-            request: build_side_request(generation_id, pack, &pending.checkpoint, kind),
+            request: build_side_request(
+                generation_id,
+                pack,
+                &pending.checkpoint,
+                kind,
+                state.narration_language,
+            ),
         }
     } else if pending.choice_refresh {
         EngineEffect::RequestGeneration {
@@ -872,6 +960,7 @@ fn reduce_regenerate(state: &EngineState, pack: &StoryPack) -> Transition {
             &pending.checkpoint,
             pending.player_action.as_ref(),
             selected_choice,
+            state.narration_language,
         );
         apply_quality_pressure_escape_with_penalties(
             &mut request.messages,
@@ -970,20 +1059,79 @@ fn reduce_accept(
         // Mismatched discard. Identity transition, no effects.
         return Ok(Transition::identity(clone_state(state)));
     }
+    if pending.awaiting_translation.is_some() {
+        // A duplicate AcceptGeneration while this generation's draft already
+        // waits on its translation (e.g. a redelivered provider result): the
+        // interception consumed the first draft, so a second one must not
+        // overwrite the stash or fire another RequestTranslation. Identity,
+        // exactly like the late/mismatched discards.
+        return Ok(Transition::identity(clone_state(state)));
+    }
 
     if pending.choice_refresh {
         return Ok(reduce_accept_choice_refresh(state, pack, pending, draft));
     }
+    // EN-first interception: while the session narrates in English and
+    // translates separately, NO untranslated model narration may reach a
+    // HistoryEntry. Stash the draft and hand the host a translation request;
+    // the gates and the commit only re-run once the translation lands (or is
+    // declared failed). Choice refreshes are exempt — their narration field is
+    // never used — and so is the Suggest side generation, a native-Korean
+    // one-sentence UI hint that is never committed as prose.
+    if intercepts_translation(state, pending, &draft) {
+        return Ok(begin_awaiting_translation(state, pack, draft));
+    }
+    accept_resolved_draft(state, pack, pending, draft)
+}
+
+/// `true` when the EN-first pipeline must hold this draft for translation:
+/// the session runs [`NarrationLanguage::EnTranslate`], the draft's narration
+/// is untranslated (`narration_source_en` still `None`) and non-empty, and the
+/// pending generation produces committed prose.
+fn intercepts_translation(
+    state: &EngineState,
+    pending: &PendingGeneration,
+    draft: &GeneratedTurnDraft,
+) -> bool {
+    state.narration_language == NarrationLanguage::EnTranslate
+        && draft.narration_source_en.is_none()
+        && !draft.narration.trim().is_empty()
+        && pending
+            .side_kind
+            .is_none_or(|kind| !matches!(kind, SideGenerationKind::Suggest))
+}
+
+/// The accept path once the narration language is resolved: a native-Korean
+/// draft, or an EN-first draft whose Korean translation already landed on it.
+/// Split out of [`reduce_accept`] so the translation-callback reducers re-enter
+/// the exact same accept flow (side dispatch, repair merge, patch, gates,
+/// commit) the original draft would have taken.
+fn accept_resolved_draft(
+    state: &EngineState,
+    pack: &StoryPack,
+    pending: &PendingGeneration,
+    draft: GeneratedTurnDraft,
+) -> Result<Transition, CoreError> {
     // Side generations (continue/suggest) accept ONLY the narration field.
     // They bypass the quality gates, the patch, and the checkpoint push: the
     // committed turn was already valid when it was accepted.
     if let Some(kind) = pending.side_kind {
-        return Ok(reduce_accept_side(state, pack, draft.narration, kind));
+        return Ok(reduce_accept_side(
+            state,
+            pack,
+            draft.narration,
+            draft.narration_source_en,
+            kind,
+        ));
     }
 
     // A narration repair has no authority over choices/state/summary. Keep
     // those fields from the first, already-valid draft and use only the newly
-    // generated prose (plus its usage accounting).
+    // generated prose (plus its usage accounting). `narration_source_en`
+    // describes the CURRENT narration, so it rides with the incoming repair
+    // draft, not the authoritative one — a fresh repair rewrote the prose in
+    // English (source reset to `None`, interception fires again), while a
+    // re-entered translated draft keeps its pairing.
     let mut accepted_draft = draft;
     let mut repair_was_distinct = true;
     if let Some(NarrationRepair::SinglePass { authoritative, .. }) = &pending.narration_repair {
@@ -992,10 +1140,12 @@ fn reduce_accept(
             &accepted_draft.narration,
         );
         let narration = std::mem::take(&mut accepted_draft.narration);
+        let source_en = accepted_draft.narration_source_en.take();
         let usage = accepted_draft.usage.take();
         accepted_draft = (**authoritative).clone();
         accepted_draft.generation_id = pending.generation_id;
         accepted_draft.narration = narration;
+        accepted_draft.narration_source_en = source_en;
         accepted_draft.usage = usage;
     }
 
@@ -1116,6 +1266,176 @@ fn reduce_accept(
     }
 }
 
+/// Stash an EN-first draft and describe the translation work for the host.
+/// The pending generation keeps its id, checkpoint, lineage, and any repair
+/// bookkeeping — only the phase marker
+/// ([`PendingGeneration::awaiting_translation`]) is set, so cancel, failure,
+/// and regenerate all keep working unchanged while a translation is in flight.
+/// The translation work is emitted BOTH here (as
+/// [`EngineEffect::RequestTranslation`], the same shape as the other request
+/// effects) and on the stashed pending state
+/// ([`PendingGeneration::awaiting_translation`]) so the host can re-derive
+/// the work after any effect-list loss without rebuilding the prompt. The
+/// view is republished so the loading overlay reflects the in-flight pass.
+fn begin_awaiting_translation(
+    state: &EngineState,
+    pack: &StoryPack,
+    draft: GeneratedTurnDraft,
+) -> Transition {
+    let request =
+        crate::prompt_context::build_translation_request(pack, &state.game, &draft.narration);
+    let mut next = clone_state(state);
+    let mut generation_id = Uuid::nil();
+    if let Some(p) = next.pending.as_mut() {
+        generation_id = p.generation_id;
+        p.awaiting_translation = Some(Box::new(AwaitingTranslation {
+            draft,
+            request: request.clone(),
+        }));
+    }
+    let view = build_view(&next, pack, next.pending.as_ref(), None);
+    Transition {
+        state: next,
+        effects: vec![
+            EngineEffect::RequestTranslation {
+                generation_id,
+                request,
+            },
+            EngineEffect::PublishView(Box::new(view)),
+        ],
+        audit: Vec::new(),
+    }
+}
+
+/// Handle [`EngineCommand::AcceptTranslation`]: the host's translation pass
+/// completed. Restores the stashed draft, pairs the English original with the
+/// Korean translation (`narration` = Korean, `narration_source_en` =
+/// English), clears the phase marker, and re-enters the same accept path —
+/// which now sees `narration_source_en` present and proceeds through the
+/// normal gates. An empty/whitespace-only translation is routed to
+/// [`reduce_translation_failed`] (degraded English commit — an empty
+/// narration must never land). Unknown/mismatched ids and a missing stash are
+/// silently discarded (identity), mirroring the
+/// [`EngineCommand::AcceptGeneration`] guards.
+fn reduce_accept_translation(
+    state: &EngineState,
+    pack: &StoryPack,
+    generation_id: Uuid,
+    text: String,
+) -> Result<Transition, CoreError> {
+    if text.trim().is_empty() {
+        return reduce_translation_failed(
+            state,
+            pack,
+            generation_id,
+            "empty translation".to_string(),
+        );
+    }
+    let Some((next, mut draft)) = restore_stashed_draft(state, generation_id) else {
+        return Ok(Transition::identity(clone_state(state)));
+    };
+    draft.narration_source_en = Some(std::mem::take(&mut draft.narration));
+    draft.narration = text;
+    reduce_accept(&next, pack, draft)
+}
+
+/// Handle [`EngineCommand::TranslationFailed`]: the translation pass errored.
+/// Intended graceful degradation — the turn still commits with the English
+/// narration as-is (the Korean repetition heuristics compare against Korean
+/// history and vacuously pass), the stash is cleared so nothing hangs, and the
+/// degradation is recorded as an audit entry (`translation_degraded: …`) on
+/// both the transition audit and the persisted audit tail — but ONLY when the
+/// degraded turn actually committed (see below).
+/// [`EngineState::quality_pressure`] is deliberately NOT bumped: the
+/// generation itself was fine, and penalizing later regenerates for a
+/// translation outage would double-punish the player.
+fn reduce_translation_failed(
+    state: &EngineState,
+    pack: &StoryPack,
+    generation_id: Uuid,
+    reason: String,
+) -> Result<Transition, CoreError> {
+    let Some((next, draft)) = restore_stashed_draft(state, generation_id) else {
+        return Ok(Transition::identity(clone_state(state)));
+    };
+    let side_kind = next.pending.as_ref().and_then(|p| p.side_kind);
+    // Bypass the interception by construction: this draft is intentionally
+    // unresolved (English narration, no source pairing).
+    let mut transition = accept_resolved_draft(&next, pack, next.pending.as_ref().unwrap(), draft)?;
+    // Audit only a turn that actually committed. The quality gates can route
+    // the degraded English draft into a narration repair instead: that
+    // transition still holds the uncommitted checkpoint plus a fresh
+    // RequestGeneration, and the repair's own outcome re-enters this reducer
+    // (or commits cleanly) — tagging now would audit a turn that never
+    // existed. Error restores (patch failure, spent repair budget) likewise
+    // commit nothing. Side generations commit by appending to the existing
+    // last entry, so they count as committed when the pending cleared
+    // without an error overlay.
+    let degraded_committed = transition.state.game.history.len() > state.game.history.len()
+        || (side_kind.is_some()
+            && transition.state.pending.is_none()
+            && !transition
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, EngineEffect::ShowRecoverableError(_))));
+    if degraded_committed {
+        let entry =
+            translation_degradation_entry(generation_id, transition.state.game.turn, &reason);
+        transition.state.audit_tail =
+            extend_audit_tail(&transition.state.audit_tail, std::slice::from_ref(&entry));
+        transition.audit.push(entry);
+    }
+    Ok(transition)
+}
+
+/// Shared guards for the translation callbacks: `Some((state_with_stash_
+/// cleared, draft))` when `generation_id` matches a pending generation that is
+/// actually holding a stashed draft; `None` for the late/mismatched/
+/// nothing-to-translate discards.
+fn restore_stashed_draft(
+    state: &EngineState,
+    generation_id: Uuid,
+) -> Option<(EngineState, GeneratedTurnDraft)> {
+    // Late discard (nothing pending), a mismatched id, and a duplicate
+    // callback (no stash held for this generation) all return `None` — the
+    // callers turn that into identity transitions.
+    let pending = state.pending.as_ref()?;
+    if pending.generation_id != generation_id {
+        // Mismatched discard. Identity transition, no effects.
+        return None;
+    }
+    let awaiting = pending.awaiting_translation.as_ref()?;
+    let mut next = clone_state(state);
+    let draft = awaiting.draft.clone();
+    if let Some(p) = next.pending.as_mut() {
+        p.awaiting_translation = None;
+    }
+    Some((next, draft))
+}
+
+/// One audit entry describing a committed-but-untranslated turn. The reason is
+/// host-authored (already sanitized like every `ProviderFailed` message); it
+/// is bounded here so a pathological string cannot bloat the audit tail.
+/// Narration prose itself never appears (story-model's change-log hard rule).
+fn translation_degradation_entry(generation_id: Uuid, turn: u32, reason: &str) -> StateChangeLog {
+    let bounded: String = reason.chars().take(240).collect();
+    StateChangeLog {
+        id: Uuid::new_v4(),
+        generation_id,
+        turn,
+        source: story_model::ChangeSource::Reducer,
+        field_path: "narration.translation".to_string(),
+        before: story_model::serde_json::Value::Null,
+        proposed: story_model::serde_json::Value::String(format!(
+            "translation_degraded: {bounded}"
+        )),
+        applied: None,
+        decision: story_model::ChangeDecision::Deferred,
+        rule_id: None,
+        reason_code: Some("translation_degraded".to_string()),
+    }
+}
+
 fn begin_single_pass_narration_repair(
     state: &EngineState,
     pack: &StoryPack,
@@ -1132,14 +1452,23 @@ fn begin_single_pass_narration_repair(
         &pending.checkpoint,
         pending.player_action.as_ref(),
         selected_choice.as_ref(),
+        state.narration_language,
     );
     // Keep the first draft's choices/patch/summary as authority across retries.
     let authoritative = match &pending.narration_repair {
         Some(NarrationRepair::SinglePass { authoritative, .. }) => (**authoritative).clone(),
         _ => rejected.clone(),
     };
+    // The rejected assistant anchor must speak the language the repair will
+    // rewrite in: for an already-translated draft (a gate rejection after
+    // AcceptTranslation) the English source is the prose the model should see
+    // and re-rewrite, not the Korean pairing.
+    let rejected_anchor = rejected
+        .narration_source_en
+        .as_deref()
+        .unwrap_or(&rejected.narration);
     let rejected_envelope = story_model::serde_json::json!({
-        "narration": &rejected.narration,
+        "narration": rejected_anchor,
         "choices": &authoritative.choices,
         "state_patch": &authoritative.proposed_patch,
         "summary": &authoritative.summary,
@@ -1154,18 +1483,26 @@ fn begin_single_pass_narration_repair(
         attempt,
         &pending.checkpoint,
         pack,
+        state.narration_language == NarrationLanguage::EnTranslate,
     );
     let attempt_note = if attempt >= MAX_NARRATION_REPAIR_ATTEMPTS {
         "This is the final automatic repair attempt."
     } else {
         "A second automatic repair is available if this still hard-fails."
     };
+    // EN-first sessions rewrite the rejected prose in English; the translation
+    // interception fires again on the repaired draft before any gate re-runs.
+    let rewrite_language = if state.narration_language == NarrationLanguage::EnTranslate {
+        "English"
+    } else {
+        "Korean"
+    };
     request.messages.push(story_model::ChatMessage {
         role: "user".to_string(),
         content: format!(
             "# Narration-only quality repair\n\
              {repair_body}\n\
-             Return one complete valid JSON envelope. Rewrite `narration` from scratch in natural Korean. \
+             Return one complete valid JSON envelope. Rewrite `narration` from scratch in natural {rewrite_language}. \
              Preserve `choices`, `state_patch`, and `summary` exactly; the engine will ignore changes to them. \
              Do not explain the repair or mention these instructions. {attempt_note}"
         ),
@@ -1224,17 +1561,20 @@ fn narration_repair_failed(
 }
 
 /// Shared repair-instruction body. Attempt ≥1 appends the required lead;
-/// attempt ≥2 adds the forced-beat escape hatch with banned motifs.
+/// attempt ≥2 adds the forced-beat escape hatch with banned motifs. When
+/// `en_narration` is set (EN-first session), the instructions additionally
+/// demand the rewrite itself in English.
 fn quality_repair_user_message(
     report: &crate::narration_quality::NarrationQualityReport,
     history: &[HistoryEntry],
     attempt: u8,
     game: &GameState,
     pack: &StoryPack,
+    en_narration: bool,
 ) -> String {
     let mut body = format!(
         "The engine rejected the narration for these reasons:\n- {}",
-        report.repair_instructions()
+        report.repair_instructions(en_narration)
     );
     if attempt >= 1 {
         body.push_str(&format!(
@@ -1245,11 +1585,7 @@ fn quality_repair_user_message(
     if attempt >= 2 {
         body.push('\n');
         body.push_str(&forced_scene_advance_directive(
-            history,
-            report,
-            attempt,
-            game,
-            pack,
+            history, report, attempt, game, pack,
         ));
     }
     body
@@ -1396,6 +1732,7 @@ fn begin_choice_refresh(
         choice_refresh_attempt: 1,
         choice_refresh_rejected: Vec::new(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: None,
         lorebook_activations: Vec::new(),
     };
@@ -1628,6 +1965,7 @@ fn reduce_fallback_to_single_pass(
         &pending.checkpoint,
         pending.player_action.as_ref(),
         None,
+        state.narration_language,
     );
     let next = clone_state(state);
     // Keep pending (still in flight); the lineage already holds this id.
@@ -1723,10 +2061,17 @@ fn begin_side_generation(
         choice_refresh_attempt: 0,
         choice_refresh_rejected: Vec::new(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: Some(kind),
         lorebook_activations: Vec::new(),
     };
-    let request = build_side_request(generation_id, pack, &state.game, kind);
+    let request = build_side_request(
+        generation_id,
+        pack,
+        &state.game,
+        kind,
+        state.narration_language,
+    );
     let mut next = clone_state(state);
     next.pending = Some(pending.clone());
     next.retry_pending = None;
@@ -1756,10 +2101,16 @@ fn begin_side_generation(
 ///   discarded by construction.
 /// - Suggest stores the sentence for [`EngineState::take_suggested_action`];
 ///   game state is not touched at all.
+///
+/// `source_en` carries the English original of an EN-first side bit (already
+/// translated into `narration`); it is appended to the target entry's
+/// `narration_source_en` only when that entry already tracks an English
+/// source, so a Korean-native turn never gains a spurious EN field.
 fn reduce_accept_side(
     state: &EngineState,
     pack: &StoryPack,
     narration: String,
+    source_en: Option<String>,
     kind: SideGenerationKind,
 ) -> Transition {
     let mut next = clone_state(state);
@@ -1780,6 +2131,12 @@ fn reduce_accept_side(
             {
                 entry.narration.push_str("\n\n");
                 entry.narration.push_str(&continuation);
+                if let Some(en) = source_en.as_deref().filter(|en| !en.trim().is_empty())
+                    && let Some(source) = entry.narration_source_en.as_mut()
+                {
+                    source.push_str("\n\n");
+                    source.push_str(en);
+                }
             }
             next.game.revision = next.game.revision.saturating_add(1);
             let extended = next.game.clone();
@@ -1877,6 +2234,10 @@ fn reduce_edit_history_narration(
     let mut next = clone_state(state);
     let edited_turn = next.game.history[index].turn;
     next.game.history[index].narration = trimmed.to_string();
+    // The edited prose has no English original anymore: a stale
+    // `narration_source_en` would keep feeding EN-first prompts (and the
+    // translation-repair anchor) text that no longer matches the narration.
+    next.game.history[index].narration_source_en = None;
     next.game.revision = next.game.revision.saturating_add(1);
     if edited_turn == next.game.turn
         && let Some((turn, slot, variants)) = next.current_variants.as_mut()
@@ -1950,7 +2311,11 @@ fn reduce_cycle_turn_variant(state: &EngineState, pack: &StoryPack, delta: i32) 
         ((*index as i64) + i64::from(delta)).rem_euclid(variants.len() as i64) as usize;
     let mut next = clone_state(state);
     if let Some(entry) = next.game.history.last_mut() {
+        // The swapped-in variant was never translated from (or paired with)
+        // an English source — keep the stale pairing from feeding EN-first
+        // prompts prose that no longer matches the displayed narration.
         entry.narration = variants[next_index].clone();
+        entry.narration_source_en = None;
     }
     next.game.revision = next.game.revision.saturating_add(1);
     next.current_variants = Some((*turn, next_index, variants.clone()));
@@ -1981,16 +2346,24 @@ fn build_side_request(
     pack: &StoryPack,
     game: &GameState,
     kind: SideGenerationKind,
+    narration_language: NarrationLanguage,
 ) -> TurnRequest {
+    // Suggest stays on the native-Korean pipeline even in an EN-first session:
+    // its one sentence is a UI hint shown in the input buffer, not committed
+    // narration, and it is exempt from the translation interception.
+    let language = match kind {
+        SideGenerationKind::Suggest => NarrationLanguage::Ko,
+        _ => narration_language,
+    };
     let bundle = match kind {
         SideGenerationKind::Continue => {
-            crate::prompt_context::build_continue_prompt(pack, game, &game.history)
+            crate::prompt_context::build_continue_prompt(pack, game, &game.history, language)
         }
         SideGenerationKind::Suggest => {
-            crate::prompt_context::build_suggest_prompt(pack, game, &game.history)
+            crate::prompt_context::build_suggest_prompt(pack, game, &game.history, language)
         }
         SideGenerationKind::Scene => {
-            crate::prompt_context::build_group_scene_prompt(pack, game, &game.history)
+            crate::prompt_context::build_group_scene_prompt(pack, game, &game.history, language)
         }
     };
     let messages = vec![
@@ -2063,6 +2436,7 @@ fn reduce_submit_choice_director(
         choice_refresh_attempt: 0,
         choice_refresh_rejected: Vec::new(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: None,
         lorebook_activations: Vec::new(),
     };
@@ -2117,6 +2491,7 @@ fn reduce_submit_free_action_director(
         choice_refresh_attempt: 0,
         choice_refresh_rejected: Vec::new(),
         narration_repair: None,
+        awaiting_translation: None,
         side_kind: None,
         lorebook_activations: Vec::new(),
     };
@@ -2287,7 +2662,9 @@ fn reduce_accept_writer_finish(
         None,
         pending.narration_repair.is_none(),
     );
-    if let Some(NarrationRepair::Writer { rejected_narration, .. }) = &pending.narration_repair
+    if let Some(NarrationRepair::Writer {
+        rejected_narration, ..
+    }) = &pending.narration_repair
         && !crate::narration_quality::repair_is_distinct(rejected_narration, &writer.narration)
     {
         quality
@@ -2392,6 +2769,7 @@ fn begin_writer_narration_repair(
         attempt,
         &pending.checkpoint,
         pack,
+        false,
     );
     let attempt_note = if attempt >= MAX_NARRATION_REPAIR_ATTEMPTS {
         "This is the final automatic repair attempt."
@@ -2545,6 +2923,7 @@ fn assemble_accepted_2stage_turn(
         choices,
         applied_patch: validated.plan.proposed_patch.clone(),
         generation_id: pending.generation_id,
+        narration_source_en: None,
     };
     game.history.push(entry);
     push_recent_summary(&mut game, turn_digest(&writer.narration, None));
@@ -2568,6 +2947,7 @@ fn assemble_accepted_2stage_turn(
         audit_tail: extend_audit_tail(&state.audit_tail, &audit),
         autosave_on_accept: state.autosave_on_accept,
         use_director_writer: state.use_director_writer,
+        narration_language: state.narration_language,
         lorebook_override: state.lorebook_override.clone(),
         suggested_action: state.suggested_action.clone(),
         variant_pool: state.variant_pool.clone(),
@@ -2661,6 +3041,9 @@ fn assemble_accepted_turn(
         choices,
         applied_patch: draft.proposed_patch.clone(),
         generation_id: draft.generation_id,
+        // EN-first sessions pair the committed Korean narration with the
+        // English source it was translated from; `None` on the native path.
+        narration_source_en: draft.narration_source_en.clone(),
     };
     game.history.push(entry);
     let digest = validated_turn_digest(&draft.narration, &draft.summary, &game.history);
@@ -2686,6 +3069,7 @@ fn assemble_accepted_turn(
         audit_tail: extend_audit_tail(&state.audit_tail, &result.change_log),
         autosave_on_accept: state.autosave_on_accept,
         use_director_writer: state.use_director_writer,
+        narration_language: state.narration_language,
         lorebook_override: state.lorebook_override.clone(),
         suggested_action: state.suggested_action.clone(),
         variant_pool: state.variant_pool.clone(),
@@ -3010,9 +3394,26 @@ pub fn build_view(
         None => (pack.opening_md.clone(), Vec::new()),
     };
 
+    // Loading phase label: the EN-first pipeline splits the wait into the
+    // English draft ("원고 생성 중...") and the Korean translation pass
+    // ("번역 중..."); the 2-stage Director/Writer path splits it into the plan
+    // ("장면 기획 중...") and the prose ("본문 작성 중..."); native single-pass
+    // sessions keep the single "생성 중..." label. The renderer keeps its own
+    // "본문 작성 중..." once Writer chunks actually stream and otherwise defers
+    // to this label, falling back to "장면 기획 중..." only when empty.
     let loading_state = loading.map(|p| LoadingState {
         generation_id: p.generation_id,
-        message_ko: "생성 중...".to_string(),
+        message_ko: if p.awaiting_translation.is_some() {
+            "번역 중...".to_string()
+        } else if state.narration_language == NarrationLanguage::EnTranslate {
+            "원고 생성 중...".to_string()
+        } else if state.use_director_writer && p.validated_plan.is_none() {
+            "장면 기획 중...".to_string()
+        } else if state.use_director_writer {
+            "본문 작성 중...".to_string()
+        } else {
+            "생성 중...".to_string()
+        },
     });
 
     // Newest committed checkpoint strictly older than the current turn: the
@@ -3235,18 +3636,29 @@ fn truncate_choice_context(text: &str, max_chars: usize) -> String {
 }
 
 /// Build a [`TurnRequest`] for one generation: deterministic system + user
-/// prompt via [`build_prompt`] and MVP sampling defaults. The provider decides
-/// whether to send the schema based on its structured-output mode. When
-/// `player_action` is `Some`, the prompt carries the parsed free-text action
-/// plus the player-sovereignty clause.
+/// prompt via [`build_prompt_with_choice`] and MVP sampling defaults. The
+/// provider decides whether to send the schema based on its structured-output
+/// mode. When `player_action` is `Some`, the prompt carries the parsed
+/// free-text action plus the player-sovereignty clause.
+/// `narration_language` selects the prompt's narration-language contract
+/// ([`NarrationLanguage::EnTranslate`] narrates in English for the separate
+/// translation pass).
 fn build_turn_request(
     generation_id: Uuid,
     pack: &StoryPack,
     game: &GameState,
     player_action: Option<&ParsedAction>,
     player_choice: Option<&story_model::Choice>,
+    narration_language: NarrationLanguage,
 ) -> TurnRequest {
-    let bundle = build_prompt_with_choice(pack, game, &game.history, player_action, player_choice);
+    let bundle = build_prompt_with_choice(
+        pack,
+        game,
+        &game.history,
+        player_action,
+        player_choice,
+        narration_language,
+    );
     let messages = vec![
         story_model::ChatMessage {
             role: "system".to_string(),
@@ -3389,7 +3801,16 @@ fn build_director_request(
     player_action: Option<&ParsedAction>,
     player_choice: Option<&story_model::Choice>,
 ) -> DirectorRequest {
-    let bundle = build_prompt_with_choice(pack, game, &game.history, player_action, player_choice);
+    let bundle = build_prompt_with_choice(
+        pack,
+        game,
+        &game.history,
+        player_action,
+        player_choice,
+        // The 2-stage path narrates natively in Korean (its Writer override
+        // says so), so the EN-first language contract never applies here.
+        NarrationLanguage::Ko,
+    );
     let mut system = bundle.system;
     system.push_str("\n\n# Director stage override\n");
     system.push_str(&pack.prompts.director);
@@ -3624,6 +4045,7 @@ fn clone_state(state: &EngineState) -> EngineState {
         audit_tail: state.audit_tail.clone(),
         autosave_on_accept: state.autosave_on_accept,
         use_director_writer: state.use_director_writer,
+        narration_language: state.narration_language,
         lorebook_override: state.lorebook_override.clone(),
         suggested_action: state.suggested_action.clone(),
         variant_pool: state.variant_pool.clone(),
@@ -3760,6 +4182,7 @@ mod tests {
             choices: Vec::new(),
             applied_patch: StatePatch::default(),
             generation_id: Uuid::new_v4(),
+            narration_source_en: None,
         }
     }
 

@@ -148,6 +148,7 @@ fn history_entry_round_trips_fully_populated() {
         choices: vec![sample_choice("ch-a")],
         applied_patch: sample_patch(),
         generation_id: uuid::Uuid::nil(),
+        narration_source_en: None,
     };
     round_trip_stable(&entry);
     let json = serde_json::to_string(&entry).unwrap();
@@ -156,6 +157,45 @@ fn history_entry_round_trips_fully_populated() {
     assert_eq!(back.scene_id, "sc-roof");
     // DateTime<Utc> is PartialEq; compare directly to avoid magic timestamps.
     assert_eq!(back.created_at, entry.created_at);
+}
+
+#[test]
+fn history_entry_narration_source_en_serde_compat_and_omission() {
+    let mut entry = HistoryEntry {
+        id: uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
+        turn: 1,
+        scene_id: "sc-roof".to_string(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-07-31T12:34:56Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        narration: "그녀는 도시 너머를 바라보았다.".to_string(),
+        narration_source_en: None,
+        player_action: None,
+        choices: vec![sample_choice("ch-a")],
+        applied_patch: sample_patch(),
+        generation_id: uuid::Uuid::nil(),
+    };
+
+    // None is omitted when serialized, and JSON lacking the key deserializes to None.
+    let mut value = serde_json::to_value(&entry).expect("serialize to value");
+    let obj = value.as_object_mut().expect("json object");
+    assert!(
+        !obj.contains_key("narration_source_en"),
+        "narration_source_en must be omitted when None: {obj:?}"
+    );
+    let legacy_json = serde_json::to_string(&value).unwrap();
+    let legacy_back: HistoryEntry = serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(legacy_back.narration_source_en, None);
+
+    // Some(...) round-trips faithfully.
+    entry.narration_source_en = Some("She looked out over the city.".to_string());
+    round_trip_stable(&entry);
+    let some_json = serde_json::to_string(&entry).unwrap();
+    let some_back: HistoryEntry = serde_json::from_str(&some_json).unwrap();
+    assert_eq!(
+        some_back.narration_source_en.as_deref(),
+        Some("She looked out over the city.")
+    );
 }
 
 #[test]

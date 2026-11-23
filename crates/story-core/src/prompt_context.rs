@@ -26,10 +26,27 @@ use std::collections::BTreeSet;
 
 use sha2::{Digest, Sha256};
 use story_model::serde_json;
-use story_model::{Choice, GameState, HistoryEntry, MemoryEntry, ParsedAction, StoryPack};
+use story_model::{
+    ChatMessage, Choice, GameState, HistoryEntry, MemoryEntry, ParsedAction, StoryPack,
+    TranslationRequest,
+};
 
+use crate::engine::NarrationLanguage;
 use crate::memory_selector::{SelectionContext, select};
 use crate::narration_quality::recurring_motifs;
+
+/// The prose a prompt anchor renders for `entry` under `narration_language`:
+/// the committed English source for EN-first sessions (when the entry kept a
+/// non-empty one — the model narrates in English, so its anchors and
+/// anti-repeat matching must see the same language it is about to write),
+/// else the narration itself. Korean sessions always read the narration, so
+/// their prompts stay byte-identical.
+fn anchor_narration(entry: &HistoryEntry, narration_language: NarrationLanguage) -> &str {
+    match (narration_language, entry.narration_source_en.as_deref()) {
+        (NarrationLanguage::EnTranslate, Some(en)) if !en.trim().is_empty() => en,
+        _ => &entry.narration,
+    }
+}
 
 /// Keep the immediately-played context crisp. Longer-lived information comes
 /// back through the scored memory recall below instead of growing forever.
@@ -56,27 +73,53 @@ pub struct PromptBundle {
 /// sovereignty reinforcement and the user prompt carries the parsed action
 /// (with `original_text` verbatim). See the module docs for the ordering rules
 /// that make it deterministic and construction-order-independent.
+///
+/// This four-argument form always narrates in Korean ([the five-argument
+/// form][build_prompt_with_choice] selects the narration language).
 pub fn build_prompt(
     pack: &StoryPack,
     state: &GameState,
     recent: &[HistoryEntry],
     player_action: Option<&ParsedAction>,
 ) -> PromptBundle {
-    build_prompt_with_choice(pack, state, recent, player_action, None)
+    build_prompt_with_choice(
+        pack,
+        state,
+        recent,
+        player_action,
+        None,
+        NarrationLanguage::Ko,
+    )
 }
 
 /// As [`build_prompt`], but includes the numbered choice the player just
-/// selected. A normal choice is not represented by `ParsedAction`, so omitting
-/// it makes successive turns look identical to the model.
+/// selected and selects the narration pipeline language. A normal choice is
+/// not represented by `ParsedAction`, so omitting it makes successive turns
+/// look identical to the model.
+///
+/// `narration_language` swaps exactly two things: the system prompt's
+/// working/display-language clause, and the prose used for the recent-turn raw
+/// window (English source when an entry carries one). Everything else —
+/// recap digests, arcs, memory recall — stays in the player's language, so
+/// [`NarrationLanguage::Ko`] output is byte-identical to the four-argument
+/// form.
 pub fn build_prompt_with_choice(
     pack: &StoryPack,
     state: &GameState,
     recent: &[HistoryEntry],
     player_action: Option<&ParsedAction>,
     player_choice: Option<&Choice>,
+    narration_language: NarrationLanguage,
 ) -> PromptBundle {
-    let system = build_system(pack, player_action);
-    let user = build_user(pack, state, recent, player_action, player_choice);
+    let system = build_system(pack, player_action, narration_language);
+    let user = build_user(
+        pack,
+        state,
+        recent,
+        player_action,
+        player_choice,
+        narration_language,
+    );
     bundle_from(system, user)
 }
 
@@ -120,12 +163,15 @@ const SUGGEST_SYSTEM_INSTRUCTION: &str = "\
 /// turn context plus the fixed continuation instruction and the previous
 /// narration (with the committed choices/patch echoed so the model can fill
 /// the JSON contract it will not be judged on). Pure function of its inputs.
+/// `narration_language` selects the base prompt's narration-language contract
+/// (an EN-first continuation is later intercepted for translation).
 pub fn build_continue_prompt(
     pack: &StoryPack,
     state: &GameState,
     recent: &[HistoryEntry],
+    narration_language: NarrationLanguage,
 ) -> PromptBundle {
-    let base = build_prompt(pack, state, recent, None);
+    let base = build_prompt_with_choice(pack, state, recent, None, None, narration_language);
     let mut system = base.system;
     system.push('\n');
     system.push_str(CONTINUE_SYSTEM_INSTRUCTION);
@@ -140,7 +186,7 @@ pub fn build_continue_prompt(
             "\n## turn {} narration (이전 내레이션 — 이 바로 뒤에서 계속)\n",
             entry.turn
         ));
-        user.push_str(&entry.narration);
+        user.push_str(anchor_narration(entry, narration_language));
         user.push('\n');
         user.push_str(
             "\n응답 형식 유지를 위해 아래 현재 값을 그대로 복사한다(엔진은 narration만 수용한다).\n",
@@ -161,12 +207,15 @@ pub fn build_continue_prompt(
 /// [`crate::engine_cmd::EngineCommand::SuggestAction`]: the standard turn
 /// context plus the fixed one-sentence player-action suggestion instruction
 /// with its player-sovereignty clause. Pure function of its inputs.
+/// `narration_language` selects the base prompt's narration-language contract
+/// (the engine keeps suggestions on the Korean pipeline).
 pub fn build_suggest_prompt(
     pack: &StoryPack,
     state: &GameState,
     recent: &[HistoryEntry],
+    narration_language: NarrationLanguage,
 ) -> PromptBundle {
-    let base = build_prompt(pack, state, recent, None);
+    let base = build_prompt_with_choice(pack, state, recent, None, None, narration_language);
     let mut system = base.system;
     system.push('\n');
     system.push_str(SUGGEST_SYSTEM_INSTRUCTION);
@@ -199,13 +248,15 @@ summary)을 유지하되 choices/state_patch/summary는 형식 유지용 복사�
 /// [`crate::engine_cmd::EngineCommand::GroupScene`]: the standard turn
 /// context plus the fixed group-conversation instruction, the cast list, and
 /// the previous narration the scene bit continues from. Pure function of its
-/// inputs.
+/// inputs. `narration_language` selects the base prompt's narration-language
+/// contract (an EN-first scene bit is later intercepted for translation).
 pub fn build_group_scene_prompt(
     pack: &StoryPack,
     state: &GameState,
     recent: &[HistoryEntry],
+    narration_language: NarrationLanguage,
 ) -> PromptBundle {
-    let base = build_prompt(pack, state, recent, None);
+    let base = build_prompt_with_choice(pack, state, recent, None, None, narration_language);
     let mut system = base.system;
     system.push('\n');
     system.push_str(GROUP_SCENE_SYSTEM_INSTRUCTION);
@@ -239,7 +290,7 @@ pub fn build_group_scene_prompt(
             "\n## turn {} narration (이전 내레이션 — 이 장면에 이어서 대화)\n",
             entry.turn
         ));
-        user.push_str(&entry.narration);
+        user.push_str(anchor_narration(entry, narration_language));
         user.push('\n');
         user.push_str(
             "\n응답 형식 유지를 위해 아래 현재 값을 그대로 복사한다(엔진은 narration만 수용한다).\n",
@@ -257,10 +308,102 @@ pub fn build_group_scene_prompt(
 }
 
 // ---------------------------------------------------------------------------
+// EN-first translation request
+// ---------------------------------------------------------------------------
+
+/// Fixed Korean instruction for the narration translation pass: literary
+/// Korean, preserve the given proper-noun spellings verbatim, no content
+/// changes, translation-only output. Style follows the side-prompt consts
+/// above (engine-owned contract the provider must not restate).
+const TRANSLATION_SYSTEM_INSTRUCTION: &str = "\
+# Narration translation (engine-owned)\n\
+전문 문학 번역가로서 주어진 영어 내레이션을 자연스러운 한국어 산문으로 번역한다. \
+아래 고유명사 목록의 표기를 그대로 유지한다. 내용을 추가·삭제·요약하지 않고 \
+문체·시제·화자 구분을 지킨다. 결과물은 번역문만 출력하고 설명이나 원문을 덧붙이지 않는다.\n";
+
+/// Upper bound on proper nouns listed in a translation request. The list is a
+/// spelling guard, not a glossary — past this size it stops helping and starts
+/// costing context in every translated turn.
+const TRANSLATION_PROPER_NOUN_CAP: usize = 40;
+
+/// Deduplicating, capped insert for the proper-noun list. A free function (not
+/// a closure) so the borrowed name and the list share one lifetime.
+fn push_proper_noun<'a>(nouns: &mut Vec<&'a str>, name: &'a str) {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() && nouns.len() < TRANSLATION_PROPER_NOUN_CAP && !nouns.contains(&trimmed)
+    {
+        nouns.push(trimmed);
+    }
+}
+
+/// Build the [`TranslationRequest`] for one EN-first narration: a fixed
+/// literary-translation system prompt plus a user message carrying a bounded
+/// proper-noun list (pack character display names, then the current location
+/// and its adjacent display names, in map key order) and the delimited
+/// English source. Pure function of its inputs.
+///
+/// `max_tokens` is a placeholder (2048) matching the other engine-owned
+/// request defaults; the live provider overrides it from its runtime config,
+/// and mock/test callers bypass it entirely.
+pub fn build_translation_request(
+    pack: &StoryPack,
+    game: &GameState,
+    source_en: &str,
+) -> TranslationRequest {
+    let mut nouns: Vec<&str> = Vec::new();
+    for character in pack.characters.values() {
+        push_proper_noun(&mut nouns, &character.name);
+    }
+    if let Some(current) = pack.rules.locations.get(&game.location) {
+        push_proper_noun(&mut nouns, &current.display_name);
+        for adjacent_id in &current.adjacent {
+            if let Some(adjacent) = pack.rules.locations.get(adjacent_id) {
+                push_proper_noun(&mut nouns, &adjacent.display_name);
+            }
+        }
+    }
+
+    let mut user = String::new();
+    user.push_str("아래 영어 내레이션을 한국어로 번역한다.\n");
+    user.push_str("\n# 고유명사 표기 (이 표기를 그대로 유지)\n");
+    if nouns.is_empty() {
+        user.push_str("- (없음)\n");
+    } else {
+        for noun in &nouns {
+            user.push_str("- ");
+            user.push_str(noun);
+            user.push('\n');
+        }
+    }
+    user.push_str("\n# 번역할 영어 원문\n");
+    user.push_str("<english_source>\n");
+    user.push_str(source_en);
+    user.push_str("\n</english_source>\n");
+
+    TranslationRequest {
+        messages: vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: TRANSLATION_SYSTEM_INSTRUCTION.to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: user,
+            },
+        ],
+        max_tokens: 2048,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // system prompt
 // ---------------------------------------------------------------------------
 
-fn build_system(pack: &StoryPack, player_action: Option<&ParsedAction>) -> String {
+fn build_system(
+    pack: &StoryPack,
+    player_action: Option<&ParsedAction>,
+    narration_language: NarrationLanguage,
+) -> String {
     let mut s = String::new();
 
     // Role / safety / output contract from the Pack.
@@ -348,13 +491,28 @@ fn build_system(pack: &StoryPack, player_action: Option<&ParsedAction>) -> Strin
          Korean equivalent punctuation). Use an established character name and never invent a \
          new speaker. This is a writing and display rule, not a JSON field.\n",
     );
-    s.push_str(
-        "\n# Working and display language\n\
-         You may use English internally for analysis, retrieval keywords, and planning when it \
-         improves understanding. Do not expose that working text or a chain of thought. Every \
-         player-visible string in the JSON response, including narration and choice labels, must \
-         be natural Korean unless the story content itself requires a foreign proper noun.\n",
-    );
+    match narration_language {
+        NarrationLanguage::Ko => s.push_str(
+            "\n# Working and display language\n\
+             You may use English internally for analysis, retrieval keywords, and planning when it \
+             improves understanding. Do not expose that working text or a chain of thought. Every \
+             player-visible string in the JSON response, including narration and choice labels, must \
+             be natural Korean unless the story content itself requires a foreign proper noun.\n",
+        ),
+        // EN-first pipeline: only the narration field switches to English; a
+        // separate translation pass localizes it before the player sees it.
+        // Every other player-visible field stays Korean so the deterministic
+        // UI (choices, summaries) never needs translation.
+        NarrationLanguage::EnTranslate => s.push_str(
+            "\n# Working and display language\n\
+             You may use English internally for analysis, retrieval keywords, and planning when it \
+             improves understanding. Do not expose that working text or a chain of thought. Write \
+             the `narration` field as natural English prose. Every other player-visible string in \
+             the JSON response — choice labels and every summary field (facts, interpretation, \
+             unresolved) — must be natural Korean. In those Korean fields, keep each proper noun's \
+             established Korean spelling as given in the pack; pack canon may be written in Korean.\n",
+        ),
+    }
     s.push_str(
         "\n# Continuation and variation\n\
          Continue from the current state and the recent turns. Do not restart the opening. \
@@ -385,6 +543,7 @@ fn build_user(
     recent: &[HistoryEntry],
     player_action: Option<&ParsedAction>,
     player_choice: Option<&Choice>,
+    narration_language: NarrationLanguage,
 ) -> String {
     let mut s = String::new();
     let full = recent;
@@ -484,7 +643,11 @@ fn build_user(
     for h in recent {
         s.push_str(&format!("## turn {} ({})\n", h.turn, h.scene_id));
         s.push_str("narration: ");
-        s.push_str(&h.narration);
+        // EN-first sessions feed the raw-prose window in English when the
+        // committed entry kept its source: the model narrates in English, so
+        // its anti-repeat matching must see the prose in the same language it
+        // is about to write. Recap digests stay in the player's language.
+        s.push_str(anchor_narration(h, narration_language));
         s.push('\n');
         if let Some(act) = &h.player_action {
             s.push_str(&format!(
@@ -1220,6 +1383,7 @@ mod tests {
             }],
             applied_patch: story_model::StatePatch::default(),
             generation_id: story_model::uuid::Uuid::nil(),
+            narration_source_en: None,
         }
     }
 
@@ -1228,7 +1392,7 @@ mod tests {
         let (pack, state) = minimal_fixture();
         let recent = [committed_entry()];
 
-        let bundle = build_continue_prompt(&pack, &state, &recent);
+        let bundle = build_continue_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
 
         assert!(
             bundle
@@ -1249,7 +1413,7 @@ mod tests {
     fn suggest_prompt_carries_the_suggestion_instruction_and_sovereignty() {
         let (pack, state) = minimal_fixture();
 
-        let bundle = build_suggest_prompt(&pack, &state, &[]);
+        let bundle = build_suggest_prompt(&pack, &state, &[], NarrationLanguage::Ko);
 
         assert!(bundle.system.contains("# Suggest action (engine-owned)"));
         assert!(
@@ -1277,16 +1441,16 @@ mod tests {
         let (pack, state) = minimal_fixture();
         let recent = [committed_entry()];
 
-        let continue_a = build_continue_prompt(&pack, &state, &recent);
-        let continue_b = build_continue_prompt(&pack, &state, &recent);
+        let continue_a = build_continue_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
+        let continue_b = build_continue_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
         assert_eq!(continue_a.hash, continue_b.hash, "same inputs, same hash");
 
-        let suggest_a = build_suggest_prompt(&pack, &state, &recent);
-        let suggest_b = build_suggest_prompt(&pack, &state, &recent);
+        let suggest_a = build_suggest_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
+        let suggest_b = build_suggest_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
         assert_eq!(suggest_a.hash, suggest_b.hash);
 
-        let scene_a = build_group_scene_prompt(&pack, &state, &recent);
-        let scene_b = build_group_scene_prompt(&pack, &state, &recent);
+        let scene_a = build_group_scene_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
+        let scene_b = build_group_scene_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
         assert_eq!(scene_a.hash, scene_b.hash);
 
         let plain = build_prompt(&pack, &state, &recent, None);
@@ -1331,7 +1495,7 @@ mod tests {
         let (pack, state) = minimal_fixture();
         let recent = [committed_entry()];
 
-        let bundle = build_group_scene_prompt(&pack, &state, &recent);
+        let bundle = build_group_scene_prompt(&pack, &state, &recent, NarrationLanguage::Ko);
 
         assert!(bundle.system.contains("# Group scene (engine-owned)"));
         assert!(bundle.system.contains("두 명 이상의 등장인물"));
@@ -1384,7 +1548,7 @@ mod tests {
             },
         );
 
-        let bundle = build_group_scene_prompt(&pack, &state, &[]);
+        let bundle = build_group_scene_prompt(&pack, &state, &[], NarrationLanguage::Ko);
 
         assert!(
             bundle.user.contains("대화 가능한 인물: 한유나, 나무"),
@@ -1456,6 +1620,181 @@ mod tests {
             custom_bundle.system.contains("tension: 0..=30"),
             "{}",
             custom_bundle.system
+        );
+    }
+
+    // --- EN-first narration pipeline (NarrationLanguage::EnTranslate) -------
+
+    #[test]
+    fn ko_bundle_is_byte_identical_to_the_five_argument_ko_form() {
+        let (pack, state) = minimal_fixture();
+        let recent = [committed_entry()];
+        let four = build_prompt(&pack, &state, &recent, None);
+        let five = build_prompt_with_choice(
+            &pack,
+            &state,
+            &recent,
+            None,
+            None,
+            crate::engine::NarrationLanguage::Ko,
+        );
+        assert_eq!(four.system, five.system);
+        assert_eq!(four.user, five.user);
+        assert_eq!(four.hash, five.hash);
+    }
+
+    #[test]
+    fn en_translate_system_swaps_only_the_language_clause() {
+        let (pack, state) = minimal_fixture();
+        let bundle = build_prompt_with_choice(
+            &pack,
+            &state,
+            &[],
+            None,
+            None,
+            crate::engine::NarrationLanguage::EnTranslate,
+        );
+        let ko_bundle = build_prompt(&pack, &state, &[], None);
+
+        // The EN narration contract is present...
+        assert!(bundle.system.contains("natural English prose"));
+        // ...and every other player-visible field stays Korean.
+        assert!(bundle.system.contains("choice labels"));
+        assert!(bundle.system.contains("must be natural Korean"));
+        // The Ko narration-inclusive clause is gone...
+        assert!(
+            !bundle
+                .system
+                .contains("including narration and choice labels, must")
+        );
+        // ...while the shared clauses (anti-repeat, speaker clarity, IDs,
+        // bounds) survive untouched.
+        assert!(bundle.system.contains("# Continuation and variation"));
+        assert!(bundle.system.contains("# Speaker clarity"));
+        assert!(bundle.system.contains("# Allowed IDs"));
+        assert_eq!(
+            bundle.system.matches('\n').count(),
+            ko_bundle.system.matches('\n').count(),
+            "only the language clause body changed, not the clause count"
+        );
+    }
+
+    #[test]
+    fn en_translate_recent_window_uses_the_english_source() {
+        let (pack, state) = minimal_fixture();
+        let mut entry = committed_entry();
+        entry.narration = "유나가 빗소리를 들으며 조용히 창가에 앉아 있었다.".to_string();
+        entry.narration_source_en =
+            Some("Yuna sat quietly by the window, listening to the rain.".to_string());
+        let recent = [entry];
+
+        let en = build_prompt_with_choice(
+            &pack,
+            &state,
+            &recent,
+            None,
+            None,
+            crate::engine::NarrationLanguage::EnTranslate,
+        );
+        // Bound the window to the raw-prose block: the arc digest that
+        // follows legitimately stays Korean.
+        let window_start = en.user.find("# Recent turns").expect("recent block");
+        let window_end = en.user[window_start..]
+            .find("# Recent arc")
+            .map(|offset| window_start + offset)
+            .unwrap_or(en.user.len());
+        let window = &en.user[window_start..window_end];
+        assert!(
+            window.contains("Yuna sat quietly by the window"),
+            "the raw-prose block must use the English source: {window}"
+        );
+        assert!(
+            !window.contains("유나가 빗소리를 들으며"),
+            "the Korean narration must not back the raw-prose block in EN mode"
+        );
+
+        // Ko mode keeps the Korean narration even when the EN source exists.
+        let ko = build_prompt(&pack, &state, &recent, None);
+        let ko_window_start = ko.user.find("# Recent turns").expect("recent block");
+        assert!(ko.user[ko_window_start..].contains("유나가 빗소리를 들으며"));
+    }
+
+    #[test]
+    fn translation_request_carries_nouns_source_and_fixed_system() {
+        let (mut pack, mut state) = minimal_fixture();
+        pack.characters.insert(
+            story_model::CharacterId("c-1".to_string()),
+            named_character("c-1", "한유나"),
+        );
+        pack.rules.locations.insert(
+            LocationId("l".to_string()),
+            story_model::LocationDef {
+                id: LocationId("l".to_string()),
+                display_name: "카페 나무".to_string(),
+                adjacent: BTreeSet::new(),
+            },
+        );
+        state.characters.insert(
+            story_model::CharacterId("c-1".to_string()),
+            CharacterState {
+                affection: 0,
+                trust: 0,
+                tension: 0,
+                relationship_stage: RelationshipStage::Stranger,
+                current_emotion: Emotion::Neutral,
+                known_facts: BTreeSet::new(),
+                address_form_overrides: BTreeMap::new(),
+            },
+        );
+
+        let source = "Rain traced the window. Yuna set down her cup.";
+        let request = build_translation_request(&pack, &state, source);
+
+        assert_eq!(request.max_tokens, 2048);
+        assert_eq!(request.messages.len(), 2);
+        assert_eq!(request.messages[0].role, "system");
+        assert!(request.messages[0].content.contains("전문 문학 번역가"));
+        assert!(request.messages[0].content.contains("그대로 유지"));
+        assert!(
+            request.messages[0]
+                .content
+                .contains("추가·삭제·요약하지 않")
+        );
+        assert!(request.messages[0].content.contains("번역문만"));
+        assert_eq!(request.messages[1].role, "user");
+        let user = &request.messages[1].content;
+        assert!(
+            user.contains("- 한유나"),
+            "character display name listed: {user}"
+        );
+        assert!(
+            user.contains("- 카페 나무"),
+            "location display name listed: {user}"
+        );
+        assert!(
+            user.contains("<english_source>\nRain traced the window. Yuna set down her cup.\n</english_source>"),
+            "the English source rides delimited verbatim: {user}"
+        );
+    }
+
+    #[test]
+    fn translation_request_caps_the_proper_noun_list() {
+        let (mut pack, state) = minimal_fixture();
+        for i in 0..60 {
+            pack.characters.insert(
+                story_model::CharacterId(format!("c-{i}")),
+                named_character(&format!("c-{i}"), &format!("이름{i}")),
+            );
+        }
+        let request = build_translation_request(&pack, &state, "plain source");
+        let listed = request.messages[1]
+            .content
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
+        assert_eq!(
+            listed, TRANSLATION_PROPER_NOUN_CAP,
+            "the noun list must be bounded"
         );
     }
 }

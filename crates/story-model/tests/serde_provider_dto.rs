@@ -1,13 +1,14 @@
 //! Serde contract tests for the W5 provider cross-boundary DTOs
 //! (`ChatMessage`, `TurnRequest`, `GeneratedTurnDraft`, `ProviderHealth`,
-//! `ProviderCapabilities`, `ProviderError`).
+//! `ProviderCapabilities`, `ProviderError`, `TranslationRequest`,
+//! `TranslationResult`).
 //!
 //! These types cross the `story-provider` <-> `story-core` boundary as pure
 //! data, so their serde shape must be stable and round-trip cleanly.
 
 use story_model::{
     ChatMessage, GeneratedTurnDraft, ProviderCapabilities, ProviderError, ProviderHealth,
-    TurnRequest, TurnSummary,
+    TranslationRequest, TranslationResult, TurnRequest, TurnSummary,
 };
 use story_model::{Choice, RiskLevel, StatePatch, TokenUsage};
 
@@ -51,6 +52,7 @@ fn sample_draft() -> GeneratedTurnDraft {
             completion_tokens: 50,
             total_tokens: 150,
         }),
+        narration_source_en: None,
     }
 }
 
@@ -147,6 +149,90 @@ fn generated_turn_draft_usage_optional() {
     assert!(back.usage.is_none());
 }
 
+#[test]
+fn generated_turn_draft_narration_source_en_optional() {
+    // Present: serialized and round-trips.
+    let mut draft = sample_draft();
+    draft.narration_source_en = Some("The rain stopped.".to_string());
+    let json = serde_json::to_string(&draft).unwrap();
+    assert!(json.contains(r#""narration_source_en":"The rain stopped.""#));
+    assert_eq!(
+        serde_json::from_str::<GeneratedTurnDraft>(&json).unwrap(),
+        draft
+    );
+
+    // Old payloads without the field deserialize to None.
+    let mut value = serde_json::to_value(&draft).unwrap();
+    value.as_object_mut().unwrap().remove("narration_source_en");
+    let back: GeneratedTurnDraft = serde_json::from_value(value).unwrap();
+    assert!(back.narration_source_en.is_none());
+
+    // None is skipped on serialization (native-language single-pass drafts
+    // keep the exact pre-pipeline wire shape).
+    draft.narration_source_en = None;
+    let json = serde_json::to_string(&draft).unwrap();
+    assert!(!json.contains("narration_source_en"));
+}
+
+// ---------------------------------------------------------------------------
+// TranslationRequest / TranslationResult
+// ---------------------------------------------------------------------------
+
+#[test]
+fn translation_request_round_trip() {
+    let req = TranslationRequest {
+        messages: vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "Translate to Korean.".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "The rain stopped.".to_string(),
+            },
+        ],
+        max_tokens: 1024,
+    };
+    let json = serde_json::to_string(&req).unwrap();
+    let back: TranslationRequest = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, req);
+    assert_eq!(
+        json,
+        r#"{"messages":[{"role":"system","content":"Translate to Korean."},{"role":"user","content":"The rain stopped."}],"max_tokens":1024}"#
+    );
+}
+
+#[test]
+fn translation_result_round_trip_with_and_without_usage() {
+    let res = TranslationResult {
+        text: "비가 그쳤다.".to_string(),
+        usage: Some(TokenUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+        }),
+    };
+    let json = serde_json::to_string(&res).unwrap();
+    assert_eq!(
+        serde_json::from_str::<TranslationResult>(&json).unwrap(),
+        res
+    );
+    assert!(
+        json.contains(r#""usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}"#)
+    );
+
+    let bare = TranslationResult {
+        text: "비가 그쳤다.".to_string(),
+        usage: None,
+    };
+    let json = serde_json::to_string(&bare).unwrap();
+    assert!(json.contains(r#""usage":null"#));
+    assert_eq!(
+        serde_json::from_str::<TranslationResult>(&json).unwrap(),
+        bare
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ProviderHealth
 // ---------------------------------------------------------------------------
@@ -177,14 +263,27 @@ fn provider_capabilities_round_trip() {
         supports_structured_output: true,
         supports_director: false,
         supports_streaming: false,
+        supports_translation: false,
     };
     let json = serde_json::to_string(&caps).unwrap();
     let back: ProviderCapabilities = serde_json::from_str(&json).unwrap();
     assert_eq!(back, caps);
     assert_eq!(
         json,
-        r#"{"supports_structured_output":true,"supports_director":false,"supports_streaming":false}"#
+        r#"{"supports_structured_output":true,"supports_director":false,"supports_streaming":false,"supports_translation":false}"#
     );
+}
+
+#[test]
+fn provider_capabilities_old_blob_without_translation_defaults_false() {
+    // Capability blobs serialized before `supports_translation` existed must
+    // keep deserializing (as "no translation support").
+    let back: ProviderCapabilities = serde_json::from_str(
+        r#"{"supports_structured_output":true,"supports_director":false,"supports_streaming":false}"#,
+    )
+    .unwrap();
+    assert!(back.supports_structured_output);
+    assert!(!back.supports_translation);
 }
 
 // ---------------------------------------------------------------------------

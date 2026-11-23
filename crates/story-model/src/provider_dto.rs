@@ -69,6 +69,20 @@ pub struct TurnRequest {
     pub presence_penalty: Option<f32>,
 }
 
+/// A plain-prose translation request (EN-first narration pipeline).
+///
+/// The engine authors the full prompt (source text plus translation
+/// instructions) — `messages` pass through to the provider verbatim with no
+/// JSON contract. The provider returns the translated prose untouched via
+/// [`TranslationResult`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranslationRequest {
+    /// Ordered chat messages forming the translation prompt.
+    pub messages: Vec<ChatMessage>,
+    /// Maximum output tokens for the translation.
+    pub max_tokens: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Generation result (pre-validation)
 // ---------------------------------------------------------------------------
@@ -91,6 +105,21 @@ pub struct GeneratedTurnDraft {
     pub proposed_patch: StatePatch,
     /// Structured summary for memory/recall.
     pub summary: TurnSummary,
+    /// Token usage, if the provider reported it.
+    pub usage: Option<TokenUsage>,
+    /// English narration the draft was translated FROM, present only when the
+    /// engine ran the EN-first pipeline (narration generated in English, then
+    /// translated separately). `None` on the native-language single-pass path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration_source_en: Option<String>,
+}
+
+/// The raw output of one plain-prose translation call (EN-first narration
+/// pipeline): the translated text verbatim plus the server-reported usage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranslationResult {
+    /// Translated prose, exactly as the model returned it.
+    pub text: String,
     /// Token usage, if the provider reported it.
     pub usage: Option<TokenUsage>,
 }
@@ -125,6 +154,12 @@ pub struct ProviderCapabilities {
     pub supports_director: bool,
     /// Supports token streaming (MVP: `false`).
     pub supports_streaming: bool,
+    /// Supports the separate translation path ([`crate::LlmProvider`]-style
+    /// `translate` / `translate_stream`): EN-first narration translated into
+    /// the player's language by a second pass. Defaults to `false` so old
+    /// serialized capability blobs deserialize as "no translation".
+    #[serde(default)]
+    pub supports_translation: bool,
 }
 
 // ---------------------------------------------------------------------------

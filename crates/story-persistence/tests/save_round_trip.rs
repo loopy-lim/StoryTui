@@ -102,6 +102,7 @@ fn make_history(turn: u32) -> Vec<HistoryEntry> {
             choices: Vec::new(),
             applied_patch: StatePatch::default(),
             generation_id: uuid::Uuid::nil(),
+            narration_source_en: None,
         })
         .collect()
 }
@@ -420,6 +421,7 @@ fn no_secret_leak_history_narration_is_player_visible_not_a_prompt() {
         choices: Vec::new(),
         applied_patch: StatePatch::default(),
         generation_id: uuid::Uuid::nil(),
+        narration_source_en: None,
     });
     let envelope = envelope_for("narration-ok", payload);
     let json = serde_json::to_string(&envelope).unwrap();

@@ -132,6 +132,35 @@ cargo run -p storytui -- --provider-config config/storytui.local.toml
 둘 다 있으면 파일 값을 우선한다. 비밀값은 요청 시 Bearer token으로만
 사용하고 세이브·진단·Settings 화면에는 넣지 않는다.
 
+## EN-first 내레이션과 한국어 번역
+
+기본(`ko`)은 모델에게 한국어 내레이션을 한 번에 생성한다.
+`narration_language = "en-translate"`를 켜면 EN-first 파이프라인이
+동작한다: 모델은 영어로 장면을 쓰고, 엔진은 커밋 전에 초안을 가로채
+별도의 번역 패스를 돌려 한국어만 화면에 커밋한다(영어 원문은
+`narration_source_en`에 함께 보존). 약한 로컬 모델로 영어 산문을
+쓰고 강한 번역 모델과 짝지을 때 유리하다.
+
+```toml
+# 최상위 키 (기본: "ko")
+narration_language = "en-translate"
+
+[provider]
+# 번역 전용 모델. 생략하면 주 모델이 번역도 맡는다.
+# translation_model = "번역-전용-모델-ID"    # 실제 모델 ID는 storytui.local.toml에
+```
+
+- 이 모드에서는 턴 생성이 영어 산문을 스트리밍하지 않는다(한국어만
+  화면에 스트리밍됨). 대기 상태 표시는 "원고 생성 중…" → "번역 중…"으로
+  단계를 구분해 보여준다.
+- 번역 실패는 턴을 잃지 않는 우아한 저하다: 영어 내레이션이 그대로
+  커밋되고 감사 로그(audit)에 `translation_degraded`로 기록된다.
+- 번역을 지원하지 않는 프로바이더(내장 오프라인 엔진 등)에서는 매 턴
+  이 저하 경로로 동작한다 — 자국어 내레이션이 그대로 표시되고 감사
+  항목만 쌓이므로, 그런 프로바이더에서는 이 키를 켜지 않는 것이 좋다.
+- 알려진 한계: Director/Writer 2단계 경로(`use_director_writer`)는
+  한국어 네이티브로 동작하며 이 설정을 따르지 않는다.
+
 ## 내레이션 낭독(TTS)
 
 `v` 키로 낭독을 켜고 끈다. 상태는 `save_dir/user-settings.toml`에 유지되고

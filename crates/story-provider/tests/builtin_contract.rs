@@ -46,6 +46,9 @@ async fn drive_single_pass_effect(
                 EngineEffect::RequestDirector { .. } | EngineEffect::RequestWriter { .. } => {
                     panic!("unexpected 2-stage effect in single-pass test");
                 }
+                EngineEffect::RequestTranslation { .. } => {
+                    panic!("unexpected EN-first translation effect in a Korean-native test");
+                }
                 EngineEffect::PersistStableState { .. } => {}
             }
         }
@@ -123,6 +126,9 @@ async fn drive_two_stage_effect(
                 EngineEffect::RequestDirector { request, .. } => dir_req = Some(request),
                 EngineEffect::RequestWriter { request, .. } => wri_req = Some(request),
                 EngineEffect::RequestGeneration { request, .. } => gen_req = Some(request),
+                EngineEffect::RequestTranslation { .. } => {
+                    panic!("unexpected EN-first translation effect in a Korean-native test");
+                }
                 EngineEffect::PersistStableState { .. } => {}
             }
         }

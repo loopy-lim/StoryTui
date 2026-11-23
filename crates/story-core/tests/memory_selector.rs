@@ -564,6 +564,7 @@ fn history_at(scene: &str, turn: u32, narration: &str) -> HistoryEntry {
         choices: vec![],
         applied_patch: story_model::StatePatch::default(),
         generation_id: Uuid::nil(),
+        narration_source_en: None,
     }
 }
 

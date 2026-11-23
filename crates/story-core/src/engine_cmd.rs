@@ -12,7 +12,7 @@
 use story_model::uuid::Uuid;
 use story_model::{
     AppViewModel, DirectorPlan, DirectorRequest, DomainErrorView, GeneratedTurnDraft,
-    LorebookEntry, ParsedAction, TurnRequest, WriterFinish, WriterRequest,
+    LorebookEntry, ParsedAction, TranslationRequest, TurnRequest, WriterFinish, WriterRequest,
 };
 
 /// A user / host intent handed to the engine. The engine validates each
@@ -70,6 +70,31 @@ pub enum EngineCommand {
     ProviderFailed {
         generation_id: Uuid,
         error: DomainErrorView,
+    },
+    /// (EN-first pipeline) The translation pass completed. Valid only while the
+    /// pending generation holds a stashed untranslated draft
+    /// ([`PendingGeneration::awaiting_translation`] carries work for this
+    /// `generation_id`): the engine pairs the English original with `text`
+    /// (Korean) and re-enters the normal accept path — quality gates, patch,
+    /// commit. A mismatched/unknown id or a duplicate callback is silently
+    /// discarded with no state change (late-discard semantics identical to
+    /// [`Self::AcceptGeneration`]).
+    AcceptTranslation {
+        /// Id of the stashed generation this translation belongs to.
+        generation_id: Uuid,
+        /// The translated narration verbatim (player language).
+        text: String,
+    },
+    /// (EN-first pipeline) The translation pass failed. The engine restores the
+    /// stashed draft and commits the turn with the English narration as-is
+    /// (intended graceful degradation — the turn is NOT lost), records a
+    /// `translation_degraded` audit entry, and clears the stash so nothing
+    /// hangs. Same late-discard guards as [`Self::AcceptTranslation`].
+    TranslationFailed {
+        /// Id of the stashed generation whose translation failed.
+        generation_id: Uuid,
+        /// Host-sanitized failure reason (bounded by the engine when audited).
+        reason: String,
     },
     /// (W10 2-stage path, ST-033) Director generation completed. The engine
     /// validates + dry-runs `plan`; on rejection the Writer is NEVER called
@@ -220,6 +245,21 @@ pub enum EngineEffect {
         generation_id: Uuid,
         /// The assembled Writer prompt + sampling parameters.
         request: WriterRequest,
+    },
+    /// (EN-first pipeline) Call the provider's translation path for the
+    /// stashed EN draft. The host invokes `provider.translate` (or
+    /// `provider.translate_stream` when streaming is enabled and advertised)
+    /// and feeds the translated prose back as
+    /// [`EngineCommand::AcceptTranslation`]; a failure goes back as
+    /// [`EngineCommand::TranslationFailed`] (the turn still commits with the
+    /// English narration — graceful degradation). Only emitted while
+    /// [`crate::engine::EngineState::narration_language`] is
+    /// [`crate::engine::NarrationLanguage::EnTranslate`].
+    RequestTranslation {
+        /// The pending generation id whose stashed draft this translates.
+        generation_id: Uuid,
+        /// The engine-authored translation prompt + output cap.
+        request: TranslationRequest,
     },
     /// Render this view. The latest published view is what the player sees.
     /// (Boxed: `AppViewModel` carries narration + choices + status, large

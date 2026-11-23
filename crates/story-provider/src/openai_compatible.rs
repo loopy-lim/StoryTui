@@ -21,8 +21,8 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use story_model::{
     ChatMessage, DirectorPlan, DirectorRequest, GeneratedTurnDraft, ProviderCapabilities,
-    ProviderError, ProviderHealth, TokenUsage, TurnRequest, WriterEvent, WriterFinish,
-    WriterRequest,
+    ProviderError, ProviderHealth, TokenUsage, TranslationRequest, TranslationResult, TurnRequest,
+    WriterEvent, WriterFinish, WriterRequest,
 };
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
@@ -384,11 +384,7 @@ impl OpenAiCompatibleProvider {
         configured_request.temperature = temperature_override.unwrap_or(self.config.temperature);
         configured_request.top_p = self.config.top_p;
         configured_request.top_k = self.config.top_k;
-        configured_request.max_tokens = if request.max_tokens == 0 {
-            self.config.max_tokens
-        } else {
-            request.max_tokens.min(self.config.max_tokens)
-        };
+        configured_request.max_tokens = self.capped_max_tokens(request.max_tokens);
         let bounded_request = bound_context(&configured_request, self.config.context_budget_tokens);
         let send_rf = !suppress_rf && self.structured_enabled() && request.json_schema.is_some();
         let model_name = if request.model.is_empty() || request.model == "mock" {
@@ -397,13 +393,56 @@ impl OpenAiCompatibleProvider {
             &request.model
         };
         let mut body = ChatCompletionRequest::from_turn(&bounded_request, model_name, send_rf);
+        self.apply_sampler_profile(
+            &mut body,
+            temperature_override,
+            request.frequency_penalty,
+            request.presence_penalty,
+        );
+        body
+    }
+
+    /// Model id used for translation passes: the dedicated
+    /// `translation_model` when configured (an empty/whitespace value is
+    /// treated as unset), else the primary `model`.
+    fn translation_model_name(&self) -> &str {
+        self.config
+            .translation_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or(&self.config.model)
+    }
+
+    /// Cap a request's output token budget against the provider profile (`0`
+    /// means "use the profile default").
+    fn capped_max_tokens(&self, request_max_tokens: u32) -> u32 {
+        if request_max_tokens == 0 {
+            self.config.max_tokens
+        } else {
+            request_max_tokens.min(self.config.max_tokens)
+        }
+    }
+
+    /// Apply the operator's sampler profile (wire `max_tokens` field,
+    /// `temperature`, `top_p`, `top_k`, penalties, and optional local-model
+    /// anti-repetition samplers) to an assembled body. Shared by the turn and
+    /// translation assemblers so both paths put the exact same sampler block on
+    /// the wire.
+    fn apply_sampler_profile(
+        &self,
+        body: &mut ChatCompletionRequest,
+        temperature_override: Option<f32>,
+        frequency_penalty_override: Option<f32>,
+        presence_penalty_override: Option<f32>,
+    ) {
         body.max_tokens_field = self.config.max_tokens_field;
-        body.frequency_penalty = request
-            .frequency_penalty
-            .unwrap_or(self.config.frequency_penalty);
-        body.presence_penalty = request
-            .presence_penalty
-            .unwrap_or(self.config.presence_penalty);
+        body.temperature = temperature_override.unwrap_or(self.config.temperature);
+        body.top_p = self.config.top_p;
+        body.top_k = self.config.top_k;
+        body.frequency_penalty =
+            frequency_penalty_override.unwrap_or(self.config.frequency_penalty);
+        body.presence_penalty = presence_penalty_override.unwrap_or(self.config.presence_penalty);
         if self.config.local_extra_samplers {
             body.repetition_penalty = self.config.repetition_penalty;
             body.dry_multiplier = self.config.dry_multiplier;
@@ -411,6 +450,28 @@ impl OpenAiCompatibleProvider {
             body.dry_allowed_length = self.config.dry_allowed_length;
             body.dry_penalty_range = self.config.dry_penalty_range;
         }
+    }
+
+    /// Assemble the chat-completions body for a translation request
+    /// (EN-first narration pipeline). Mirrors [`Self::assemble_turn_body`]'s
+    /// policy — the operator's TOML sampler profile wins, engine-authored
+    /// messages pass through verbatim (bounded by the context budget), and
+    /// the request's output cap is respected with the profile as the upper
+    /// bound — but there is no JSON contract: `response_format` is never
+    /// attached because the model returns raw translated prose.
+    fn assemble_translate_body(&self, request: &TranslationRequest) -> ChatCompletionRequest {
+        let max_tokens = self.capped_max_tokens(request.max_tokens);
+        let bounded = TranslationRequest {
+            messages: bound_messages(
+                &request.messages,
+                max_tokens,
+                self.config.context_budget_tokens,
+            ),
+            max_tokens,
+        };
+        let model_name = self.translation_model_name();
+        let mut body = ChatCompletionRequest::from_translation(&bounded, model_name);
+        self.apply_sampler_profile(&mut body, None, None, None);
         body
     }
 
@@ -428,6 +489,93 @@ impl OpenAiCompatibleProvider {
         temperature_override: Option<f32>,
     ) -> Result<(GeneratedTurnDraft, Option<String>), ProviderError> {
         let body = self.assemble_turn_body(request, suppress_rf, temperature_override);
+        let (content, usage, finish_reason) = self
+            .post_chat_with_retries(
+                &body,
+                "chat-completion",
+                request.generation_id,
+                &self.config.model,
+                cancel,
+            )
+            .await?;
+        log_token_usage(
+            "turn",
+            request.generation_id,
+            &self.config.model,
+            usage.clone(),
+        );
+        let parsed_content = if is_choice_only_request(request) {
+            crate::recovery::parse_generated_choices(&content, request.generation_id)
+        } else {
+            parse_generated_turn(&content, request.generation_id)
+        };
+        match parsed_content {
+            Ok(outcome) => {
+                let mut draft = outcome.draft;
+                // Prefer the model's reported usage; fall back to the
+                // envelope's token counts when the body omitted them.
+                if draft.usage.is_none() {
+                    draft.usage = usage;
+                }
+                Ok((draft, finish_reason))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "story_provider::openai_compatible",
+                    generation_id = %request.generation_id,
+                    model = &self.config.model,
+                    finish_reason = finish_reason.as_deref().unwrap_or("missing"),
+                    assistant_content_chars = content.chars().count(),
+                    error = %e,
+                    "assistant content rejected by game response contract"
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// One full pass through the transient-retry loop for a translation
+    /// request (EN-first narration pipeline): the shared transport ladder of
+    /// [`Self::do_generate`] minus the turn-envelope parsing — the assistant
+    /// content is returned as sanitized translated prose (see
+    /// [`sanitized_translation`]); streamed chunks stay raw.
+    async fn do_translate(
+        &self,
+        request: &TranslationRequest,
+        cancel: &CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        let body = self.assemble_translate_body(request);
+        let model_name = self.translation_model_name();
+        let call_id = story_model::uuid::Uuid::new_v4();
+        let (content, usage, _) = self
+            .post_chat_with_retries(&body, "translation", call_id, model_name, cancel)
+            .await?;
+        log_token_usage("translation", call_id, model_name, usage.clone());
+        let text = sanitized_translation(&content);
+        if text.trim().is_empty() {
+            return Err(ProviderError::Protocol(
+                "empty translation response".to_string(),
+            ));
+        }
+        Ok(TranslationResult { text, usage })
+    }
+
+    /// The transient-retry transport ladder shared by [`Self::do_generate`]
+    /// and [`Self::do_translate`] (ADR-002): 4xx is never retried, timeouts
+    /// are never retried (a slow local model will not be faster on a fresh
+    /// attempt), and 5xx / connect / body-read / envelope-decode failures
+    /// retry up to `max_retries` with bounded exponential backoff. `cancel`
+    /// is honored before every attempt AND raced against the in-flight
+    /// request. Returns the decoded envelope's assistant content, usage, and
+    /// server-reported `finish_reason`; the caller owns domain parsing.
+    async fn post_chat_with_retries(
+        &self,
+        body: &ChatCompletionRequest,
+        log_label: &'static str,
+        log_id: story_model::uuid::Uuid,
+        log_model: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Option<TokenUsage>, Option<String>), ProviderError> {
         let max_attempts = self.config.max_retries.saturating_add(1);
 
         for attempt in 0..max_attempts {
@@ -436,7 +584,7 @@ impl OpenAiCompatibleProvider {
             }
             let send = self
                 .authorize(self.client.post(self.chat_url()))
-                .json(&body)
+                .json(body)
                 .send();
             let result = tokio::select! {
                 biased;
@@ -480,19 +628,19 @@ impl OpenAiCompatibleProvider {
                 Ok(body) => body,
                 Err(e) => {
                     // A large/slow local model can blow the request deadline
-                    // while the body is still streaming. reqwest marks that as a
-                    // timeout: surface it as `Timeout` (player sees "시간 초과"
-                    // and knows to raise `request_timeout_ms` or lower
+                    // while the body is still streaming. reqwest marks that as
+                    // a timeout: surface it as `Timeout` (player sees "시간
+                    // 초과" and knows to raise `request_timeout_ms` or lower
                     // `max_tokens`) rather than a generic protocol error.
                     let timed_out = e.is_timeout();
                     tracing::warn!(
                         target: "story_provider::openai_compatible",
-                        generation_id = %request.generation_id,
-                        model = %self.config.model,
+                        id = %log_id,
+                        model = %log_model,
                         http_status = %status,
                         timed_out,
                         error = %e,
-                        "chat-completion response body read failed"
+                        "{log_label} response body read failed"
                     );
                     // Do not retry a timeout: the model is simply slow, and a
                     // fresh attempt will time out again after another full wait.
@@ -515,12 +663,12 @@ impl OpenAiCompatibleProvider {
                     Err(e) => {
                         tracing::warn!(
                             target: "story_provider::openai_compatible",
-                            generation_id = %request.generation_id,
-                            model = %self.config.model,
+                            id = %log_id,
+                            model = %log_model,
                             http_status = %status,
                             response_chars = envelope_body.chars().count(),
                             error = %e,
-                            "chat-completion envelope decode failed; retrying if budget remains"
+                            "{log_label} envelope decode failed; retrying if budget remains"
                         );
                         if attempt + 1 < max_attempts {
                             Self::sleep_or_cancel(attempt, cancel).await?;
@@ -533,47 +681,24 @@ impl OpenAiCompatibleProvider {
                 };
             let content = parsed.content();
             let usage = parsed.usage();
-            log_token_usage(
-                "turn",
-                request.generation_id,
-                &self.config.model,
-                usage.clone(),
-            );
             let finish_reason = parsed.finish_reason().map(str::to_string);
-            let parsed_content = if is_choice_only_request(request) {
-                crate::recovery::parse_generated_choices(&content, request.generation_id)
-            } else {
-                parse_generated_turn(&content, request.generation_id)
-            };
-            return match parsed_content {
-                Ok(outcome) => {
-                    let mut draft = outcome.draft;
-                    // Prefer the model's reported usage; fall back to the
-                    // envelope's token counts when the body omitted them.
-                    if draft.usage.is_none() {
-                        draft.usage = usage;
-                    }
-                    Ok((draft, finish_reason))
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target: "story_provider::openai_compatible",
-                        generation_id = %request.generation_id,
-                        model = %self.config.model,
-                        finish_reason = finish_reason.as_deref().unwrap_or("missing"),
-                        assistant_content_chars = content.chars().count(),
-                        error = %e,
-                        "assistant content rejected by game response contract"
-                    );
-                    Err(e)
-                }
-            };
+            return Ok((content, usage, finish_reason));
         }
         // Defensive: all attempts hit the transient-retry path without returning.
         Err(ProviderError::Protocol(
             "retry budget exhausted".to_string(),
         ))
     }
+}
+
+/// Final-text sanitizer for translation passes, mirroring what the native
+/// narration path applies inside the contract parser: drop a leading hybrid
+/// reasoning block, then strip foreign-script contamination that merged local
+/// models occasionally bleed into Korean prose. A translation that sanitizes
+/// to nothing is indistinguishable from no answer — the callers surface a
+/// protocol error so the engine degrades gracefully.
+fn sanitized_translation(content: &str) -> String {
+    crate::recovery::scrub_foreign_scripts(&crate::recovery::strip_reasoning(content))
 }
 
 fn is_choice_only_request(request: &TurnRequest) -> bool {
@@ -594,6 +719,17 @@ fn is_json_envelope_failure(detail: &str) -> bool {
 
 fn narration_char_count(draft: &GeneratedTurnDraft) -> usize {
     draft.narration.chars().count()
+}
+
+/// Whether the turn's narration is expected in English (EN-first pipeline).
+/// Inferred from the engine-authored working-language clause carried in the
+/// request's system message — the same marker the engine's own repair
+/// prompts key on — so the length-repair instruction names the language the
+/// model was actually asked to write in.
+fn requests_english_narration(request: &TurnRequest) -> bool {
+    request.messages.iter().any(|message| {
+        message.role == "system" && message.content.contains("natural English prose")
+    })
 }
 
 fn length_repair_request(
@@ -618,10 +754,19 @@ fn length_repair_request(
         content: story_model::serde_json::to_string(&anchor)
             .unwrap_or_else(|_| first.narration.clone()),
     });
+    // The expansion asks for the narration language the original request
+    // contracted: Korean by default (byte-identical instruction), English for
+    // EN-first sessions (the Korean translation pass runs later, on the
+    // expanded prose).
+    let narration_language = if requests_english_narration(request) {
+        "영어"
+    } else {
+        "한국어"
+    };
     retry.messages.push(story_model::ChatMessage {
         role: "user".to_string(),
         content: format!(
-            "위 응답은 JSON 계약을 지켰지만 장면 본문(narration)이 짧습니다. 같은 사건과 같은 choices·state_patch를 유지하면서 narration만 최소 {min_chars}자의 풍부한 한국어 본문으로 다시 씁니다. 감각 묘사·대화·행동·감정 변화를 여러 문단으로 포함하고, 동일한 구조의 JSON 객체 하나만 반환하세요."
+            "위 응답은 JSON 계약을 지켰지만 장면 본문(narration)이 짧습니다. 같은 사건과 같은 choices·state_patch를 유지하면서 narration만 최소 {min_chars}자의 풍부한 {narration_language} 본문으로 다시 씁니다. 감각 묘사·대화·행동·감정 변화를 여러 문단으로 포함하고, 동일한 구조의 JSON 객체 하나만 반환하세요."
         ),
     });
     retry
@@ -824,6 +969,7 @@ impl crate::provider::LlmProvider for OpenAiCompatibleProvider {
             supports_structured_output: self.structured_enabled(),
             supports_director: true,
             supports_streaming: true,
+            supports_translation: true,
         }
     }
 
@@ -1306,6 +1452,116 @@ impl crate::provider::LlmProvider for OpenAiCompatibleProvider {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Plain-prose translation (EN-first narration pipeline): a plain
+    /// (non-JSON-schema) chat completion whose engine-authored messages pass
+    /// through verbatim, with the full transient-retry ladder of
+    /// [`Self::generate_turn`] (via [`Self::do_translate`]) and no recursion —
+    /// a translation failure surfaces to the engine, which degrades
+    /// gracefully (M2).
+    async fn translate(
+        &self,
+        request: TranslationRequest,
+        cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        self.do_translate(&request, &cancel).await
+    }
+
+    /// Streaming translation: reuses the shared SSE pump of
+    /// [`Self::write_stream`] — the decoded text deltas are RAW translated
+    /// prose (no [`crate::narration_stream::NarrationStreamExtractor`]: there
+    /// is no JSON envelope to strip), forwarded to `sink` in arrival order;
+    /// the full text plus usage is returned once `[DONE]` is observed. The
+    /// FINAL text is sanitized exactly like the non-streaming path
+    /// ([`sanitized_translation`]); the streamed chunks stay raw. A body that
+    /// ends without `[DONE]` is a protocol error (no partial commits). One
+    /// pre-chunk fallback mirrors [`Self::generate_turn_stream`]'s documented
+    /// semantics: a failure before any chunk was surfaced retries once
+    /// non-streaming (nothing visible could be duplicated); once chunks have
+    /// been surfaced the error is returned for graceful degradation.
+    async fn translate_stream(
+        &self,
+        request: TranslationRequest,
+        sink: Sender<WriterEvent>,
+        cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        let mut body = self.assemble_translate_body(&request);
+        body.stream = true;
+        // Ask spec-conformant servers to attach a final usage frame so token
+        // accounting does not silently disappear on this streamed path either
+        // (same pattern as the turn/writer streaming paths).
+        body.stream_options = Some(crate::envelope::StreamOptions {
+            include_usage: true,
+        });
+        let model_name = self.translation_model_name();
+        let call_id = story_model::uuid::Uuid::new_v4();
+
+        // Latched only when a chunk is actually accepted by the sink, gating
+        // the non-streaming fallback below (same discipline as the turn path).
+        let mut emitted = false;
+        let stream_result = self
+            .run_sse_stream(&body, &cancel, |text| {
+                if sink
+                    .try_send(WriterEvent::Chunk {
+                        text: text.to_string(),
+                    })
+                    .is_ok()
+                {
+                    emitted = true;
+                }
+            })
+            .await;
+        // A body that ends without `[DONE]` is a protocol error so partial
+        // translations never commit — folded into the fallback decision so a
+        // pre-chunk occurrence still gets the single non-streaming attempt.
+        let summary = match stream_result {
+            Ok(summary) if summary.saw_done => Ok(summary),
+            Ok(_) => Err(ProviderError::Protocol(
+                "stream ended without [DONE]".to_string(),
+            )),
+            Err(error) => Err(error),
+        };
+        let summary = match summary {
+            Ok(summary) => summary,
+            // Cancellation is player intent, not a failure — never retried.
+            Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
+            // A timeout means the model is slow; re-asking non-streaming would
+            // just re-wait the full deadline, so surface it (same policy as
+            // the turn streaming path).
+            Err(error @ ProviderError::Timeout { .. }) => return Err(error),
+            Err(error) if !emitted => {
+                tracing::warn!(
+                    target: "story_provider::openai_compatible",
+                    call_id = %call_id,
+                    error = %error,
+                    "translation stream failed before any chunk; falling back to non-streaming translation"
+                );
+                return self.do_translate(&request, &cancel).await;
+            }
+            // Mid-stream break: chunks were already surfaced and a retry could
+            // duplicate visible prose — surface the error; the engine degrades
+            // gracefully.
+            Err(error) => return Err(error),
+        };
+
+        // Best-effort final notification; a dropped receiver is not an error.
+        let _ = sink.try_send(WriterEvent::Done {
+            usage: summary.usage.clone(),
+            finish_reason: summary.finish_reason.clone(),
+        });
+
+        log_token_usage("translation", call_id, model_name, summary.usage.clone());
+        let text = sanitized_translation(&summary.full_text);
+        if text.trim().is_empty() {
+            return Err(ProviderError::Protocol(
+                "empty translation response".to_string(),
+            ));
+        }
+        Ok(TranslationResult {
+            text,
+            usage: summary.usage,
+        })
     }
 }
 

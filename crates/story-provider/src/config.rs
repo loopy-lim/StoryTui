@@ -66,6 +66,10 @@ pub struct ProviderConfig {
     /// Model id to target. Defaults to empty — the operator must set this.
     #[serde(default)]
     pub model: String,
+    /// Optional dedicated model for the translation pass (EN-first narration
+    /// pipeline). When unset, translation uses the primary `model`.
+    #[serde(default)]
+    pub translation_model: Option<String>,
     /// Optional environment variable whose value is sent as a Bearer token.
     /// The secret itself is never serialized or stored in diagnostics.
     #[serde(default)]
@@ -160,6 +164,7 @@ impl ProviderConfig {
             health_path: default_health_path(),
             models_path: default_models_path(),
             model: String::new(),
+            translation_model: None,
             api_key_env: None,
             api_key_file: None,
             api_key: None,
@@ -383,6 +388,27 @@ model = "mlx-community/x"
         c.normalize_paths();
         assert_eq!(c.chat_path, "/v1/chat/completions");
         assert_eq!(c.models_path, "/v1/models");
+    }
+
+    #[test]
+    fn translation_model_defaults_to_none_and_parses_when_set() {
+        assert!(ProviderConfig::defaults().translation_model.is_none());
+
+        let toml_str = r#"
+[provider]
+base_url = "http://127.0.0.1:9090"
+model = "mlx-community/x"
+translation_model = "mlx-community/translator-y"
+"#;
+        #[derive(Deserialize)]
+        struct Cfg {
+            provider: ProviderConfig,
+        }
+        let cfg: Cfg = toml::from_str(toml_str).expect("parse");
+        assert_eq!(
+            cfg.provider.translation_model.as_deref(),
+            Some("mlx-community/translator-y")
+        );
     }
 
     #[test]

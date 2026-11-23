@@ -188,6 +188,7 @@ pub fn parse_generated_turn(raw: &str, generation_id: Uuid) -> Result<ParseOutco
         proposed_patch: parsed.state_patch,
         summary: parsed.summary,
         usage: parsed.usage,
+        narration_source_en: None,
     };
     Ok(ParseOutcome { draft, repairs })
 }
@@ -278,6 +279,7 @@ pub fn parse_generated_choices(
                 source_history_ids: Vec::new(),
             },
             usage: parsed.usage,
+            narration_source_en: None,
         },
         repairs,
     })

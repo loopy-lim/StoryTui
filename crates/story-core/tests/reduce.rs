@@ -143,6 +143,7 @@ fn valid_draft(generation_id: uuid::Uuid, affection_delta: i16) -> GeneratedTurn
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 
@@ -169,6 +170,7 @@ fn malformed_draft(generation_id: uuid::Uuid) -> GeneratedTurnDraft {
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 
@@ -1925,6 +1927,7 @@ fn side_draft(generation_id: uuid::Uuid, narration: &str) -> GeneratedTurnDraft 
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 

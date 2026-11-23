@@ -91,6 +91,7 @@ fn selectable_slots(save_store: &SaveStore, pack: &StoryPack, mode: SaveLoadMode
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)] // host adapter keeps all effect-owned handles explicit
 pub fn handle_request(
     request: SaveLoadRequest,
     engine: &mut EngineState,
@@ -98,6 +99,7 @@ pub fn handle_request(
     pack: &StoryPack,
     save_store: &SaveStore,
     use_director_writer: bool,
+    narration_language: story_core::NarrationLanguage,
     cancellation: &mut Option<(story_model::uuid::Uuid, CancellationToken)>,
 ) {
     match request {
@@ -128,6 +130,7 @@ pub fn handle_request(
                         token.cancel();
                     }
                     restored.use_director_writer = use_director_writer;
+                    restored.narration_language = narration_language;
                     *engine = restored;
                     app.close_save_load();
                     refresh_app_lists(app, engine, pack);

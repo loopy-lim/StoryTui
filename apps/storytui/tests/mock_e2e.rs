@@ -15,15 +15,22 @@
 //! the stage-2 policy while the turn itself commits.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use story_core::engine::{EngineState, reduce};
 use story_core::engine_cmd::{EngineCommand, EngineEffect};
 use story_model::StoryPack;
 use story_model::{
-    ChangeDecision, CharacterId, Choice, GeneratedTurnDraft, RiskLevel, StatePatch, TurnSummary,
+    ChangeDecision, CharacterId, Choice, GeneratedTurnDraft, ProviderCapabilities, ProviderError,
+    ProviderHealth, RiskLevel, StatePatch, TranslationRequest, TranslationResult, TurnRequest,
+    TurnSummary,
 };
-use story_persistence::PackLoader;
+use story_persistence::{PackLoader, SaveStore};
 use story_provider::{LlmProvider, MockProvider, MockResponse};
+use story_tts::{TtsConfig, TtsService};
+use story_tui::App;
+use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
 const YUNA: &str = "yuna";
@@ -87,6 +94,7 @@ fn draft_with_patch(narration: &str, patch: StatePatch) -> GeneratedTurnDraft {
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 
@@ -423,4 +431,499 @@ async fn malformed_draft_drops_unknown_keys_and_commits_the_turn() {
             .any(|e| matches!(e, EngineEffect::ShowRecoverableError(_))),
         "a dropped key must not surface an error"
     );
+}
+
+// ---------------------------------------------------------------------------
+// EN-first narration pipeline through the REAL host loop (M3): the mock
+// scripts English drafts + Korean translations, the session runs
+// `host::dispatch` / `host::handle_host_message` exactly like the
+// interactive loop, and the committed history is asserted.
+// ---------------------------------------------------------------------------
+
+/// `MockProvider` reports an empty model name (the trait default), which the
+/// host's model-not-selected guard treats as "first run" and blocks. This
+/// thin wrapper keeps every scripted Mock behavior and only reports a model
+/// name — the same trick a real provider's config does.
+struct NamedMockProvider {
+    mock: MockProvider,
+    model: &'static str,
+    /// One-shot scripted translation failure, drained by the first
+    /// `translate` call. `MockProvider`'s translation FIFO only holds
+    /// successes, so "fail once, then translate normally" needs this gate
+    /// ahead of the queue.
+    fail_first_translation: std::sync::Mutex<Option<ProviderError>>,
+    /// Call counters pinned by the streaming integration tests.
+    turn_stream_calls: std::sync::atomic::AtomicUsize,
+    translate_stream_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl NamedMockProvider {
+    fn new(mock: MockProvider, model: &'static str) -> Self {
+        Self {
+            mock,
+            model,
+            fail_first_translation: std::sync::Mutex::new(None),
+            turn_stream_calls: std::sync::atomic::AtomicUsize::new(0),
+            translate_stream_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn with_fail_first_translation(self, error: ProviderError) -> Self {
+        *self
+            .fail_first_translation
+            .lock()
+            .expect("translation gate poisoned") = Some(error);
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for NamedMockProvider {
+    fn id(&self) -> &str {
+        self.mock.id()
+    }
+
+    fn model_name(&self) -> &str {
+        self.model
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.mock.capabilities()
+    }
+
+    async fn health(&self) -> Result<ProviderHealth, ProviderError> {
+        self.mock.health().await
+    }
+
+    async fn generate_turn(
+        &self,
+        request: TurnRequest,
+        cancel: CancellationToken,
+    ) -> Result<GeneratedTurnDraft, ProviderError> {
+        let generation_id = request.generation_id;
+        let mut draft = self.mock.generate_turn(request, cancel).await?;
+        // Echo — real providers do this on the wire and reduce_accept matches
+        // the ids; scripted drafts carry the nil default (see drive_generation).
+        draft.generation_id = generation_id;
+        Ok(draft)
+    }
+
+    // Deliberately NOT delegated: an EnTranslate session must never stream the
+    // English turn (Korean-only display). If the host wrongly took the
+    // streaming turn path, this surfaces the marker error instead of silently
+    // consuming a scripted draft — the no-error assertions below then fail
+    // with the reason in the message.
+    async fn generate_turn_stream(
+        &self,
+        _req: TurnRequest,
+        _sink: Sender<story_model::WriterEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<GeneratedTurnDraft, ProviderError> {
+        self.turn_stream_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ProviderError::Protocol(
+            "en-translate turn generation must not stream English prose".to_string(),
+        ))
+    }
+
+    async fn translate(
+        &self,
+        request: TranslationRequest,
+        cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        if let Some(error) = self
+            .fail_first_translation
+            .lock()
+            .expect("translation gate poisoned")
+            .take()
+        {
+            return Err(error);
+        }
+        self.mock.translate(request, cancel).await
+    }
+
+    async fn translate_stream(
+        &self,
+        request: TranslationRequest,
+        sink: Sender<story_model::WriterEvent>,
+        cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        self.translate_stream_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.mock.translate_stream(request, sink, cancel).await
+    }
+}
+
+struct HostLoop {
+    engine: EngineState,
+    app: App,
+    pack: StoryPack,
+    provider: Arc<dyn LlmProvider>,
+    config: storytui::config::RuntimeConfig,
+    save_store: SaveStore,
+    tts: TtsService,
+    images: storytui::host::SceneImageStores,
+    tx: UnboundedSender<storytui::host::HostMessage>,
+    rx: UnboundedReceiver<storytui::host::HostMessage>,
+    cancellation: Option<(story_model::uuid::Uuid, CancellationToken)>,
+    automation: storytui::host::TurnAutomation,
+    _dir: PathBuf,
+}
+
+/// An EnTranslate host session over the rainy-reunion pack: streaming turn
+/// render enabled, translation advertised, session language set the same way
+/// `host::run` does after config load.
+async fn en_translate_host_loop(provider: Arc<NamedMockProvider>) -> HostLoop {
+    let dir = std::env::temp_dir().join(format!(
+        "storytui-mock-e2e-en-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("save dir");
+
+    let pack = load_pack();
+    let mut engine = EngineState::initial(&pack);
+    engine.narration_language = story_core::NarrationLanguage::EnTranslate;
+    let app = App::new(story_core::engine::build_view(&engine, &pack, None, None));
+
+    let mut provider_config = story_provider::ProviderConfig::defaults();
+    provider_config.model = "mock-en-model".to_string();
+    provider_config.stream_turns = true;
+    let config = storytui::config::RuntimeConfig {
+        provider: provider_config.clone(),
+        providers: vec![provider_config],
+        stage_defaults: Default::default(),
+        fallback_model: String::new(),
+        base_sampling: (0.85, 0.92, 40),
+        director_model: None,
+        choice_model: None,
+        writer_model: None,
+        tts: TtsConfig::default(),
+        save_dir: dir.clone(),
+        player: storytui::config::PlayerProfile::default(),
+        use_director_writer: false,
+        narration_language: story_core::NarrationLanguage::EnTranslate,
+        pack_dir: rainy_reunion_root(),
+        source_path: None,
+    };
+
+    let (tx, rx) = unbounded_channel();
+    HostLoop {
+        engine,
+        app,
+        pack,
+        provider,
+        config,
+        save_store: SaveStore::open(&dir).expect("save store"),
+        tts: TtsService::new(TtsConfig::default()),
+        images: storytui::host::SceneImageStores::default(),
+        tx,
+        rx,
+        cancellation: None,
+        automation: storytui::host::TurnAutomation::default(),
+        _dir: dir,
+    }
+}
+
+impl HostLoop {
+    /// Receive and handle provider/engine messages until the engine is idle.
+    /// Panics on any surfaced error overlay — the scripted happy paths must
+    /// never break the loop.
+    async fn settle_until_idle(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.engine.pending.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the pending generation to settle"
+            );
+            let message = match tokio::time::timeout(Duration::from_secs(5), self.rx.recv()).await {
+                Ok(Some(message)) => message,
+                other => panic!("no provider message arrived: {other:?}"),
+            };
+            storytui::host::handle_host_message(
+                message,
+                &mut self.engine,
+                &mut self.app,
+                &self.pack,
+                &self.provider,
+                &self.config,
+                &self.save_store,
+                &self.tts,
+                &mut self.images,
+                &self.tx,
+                &mut self.cancellation,
+                &mut self.automation,
+            )
+            .await
+            .expect("handle_host_message");
+            assert!(
+                self.app.view.error.is_none(),
+                "unexpected error overlay: {:?}",
+                self.app.view.error
+            );
+        }
+    }
+
+    async fn dispatch(&mut self, command: EngineCommand) {
+        storytui::host::dispatch(
+            command,
+            &mut self.engine,
+            &mut self.app,
+            &self.pack,
+            &self.provider,
+            &self.config,
+            &self.save_store,
+            &self.tts,
+            &mut self.images,
+            &self.tx,
+            &mut self.cancellation,
+        )
+        .await
+        .expect("dispatch");
+    }
+}
+
+fn translation_caps() -> ProviderCapabilities {
+    ProviderCapabilities {
+        supports_structured_output: false,
+        supports_director: false,
+        // Advertised on purpose: with `stream_turns` on, a host bug that
+        // streamed the English turn would hit the wrapper's marker error
+        // above instead of a scripted draft.
+        supports_streaming: true,
+        supports_translation: true,
+    }
+}
+
+#[tokio::test]
+async fn en_translate_host_loop_commits_korean_with_english_source() {
+    let narration_en = "Yuna watches the rain trace the cafe window, then quietly offers a chair.";
+    let narration_ko = "유나가 카페 창문을 따라 흐르는 빗줄기를 바라보다가, 조용히 의자를 내민다.";
+    let provider = Arc::new(NamedMockProvider::new(
+        MockProvider::new("mock-en-translate")
+            .with_capabilities(translation_caps())
+            .with(MockResponse::Draft(legal_draft(narration_en, 1)))
+            .with_translation(TranslationResult {
+                text: narration_ko.to_string(),
+                usage: None,
+            }),
+        "mock-en-model",
+    ));
+    let mut session = en_translate_host_loop(Arc::clone(&provider)).await;
+
+    session.dispatch(EngineCommand::StartNewGame).await;
+    session.settle_until_idle().await;
+
+    // The committed narration is the KOREAN translation; the English draft is
+    // preserved as its source — never the other way around.
+    let entry = session.engine.game.history.last().expect("committed turn");
+    assert_eq!(entry.turn, 1);
+    assert_eq!(entry.narration, narration_ko);
+    assert_eq!(entry.narration_source_en.as_deref(), Some(narration_en));
+    assert!(session.engine.pending.is_none(), "stash cleared");
+    assert_eq!(
+        session.app.view.status.turn, 1,
+        "the published view advanced with the commit"
+    );
+    // The loading overlay walked through the translation phase (원고 생성 중… →
+    // 번역 중…) and is gone once idle.
+    assert!(session.app.view.loading.is_none());
+}
+
+#[tokio::test]
+async fn en_translate_streaming_forwards_korean_chunks_without_streaming_english_turn() {
+    let narration_en = "Yuna watches the rain trace the cafe window, then quietly offers a chair.";
+    let narration_ko = "유나가 카페 창문을 따라 흐르는 빗줄기를 바라보다가, 조용히 의자를 내민다.";
+    let provider = Arc::new(NamedMockProvider::new(
+        MockProvider::new("mock-en-translate-stream")
+            .with_capabilities(translation_caps())
+            .with(MockResponse::Draft(legal_draft(narration_en, 1)))
+            .with_translation(TranslationResult {
+                text: narration_ko.to_string(),
+                usage: None,
+            }),
+        "mock-en-model",
+    ));
+    let mut session = en_translate_host_loop(Arc::clone(&provider)).await;
+
+    session.dispatch(EngineCommand::StartNewGame).await;
+
+    let mut observed_chunks = Vec::new();
+    let mut rendered_during_translation_stream = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while session.engine.pending.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for streaming translation loop"
+        );
+        let message = tokio::time::timeout(Duration::from_secs(5), session.rx.recv())
+            .await
+            .expect("message timeout")
+            .expect("channel open");
+        let is_chunk = matches!(message, storytui::host::HostMessage::WriterChunk { .. });
+        if let storytui::host::HostMessage::WriterChunk { ref text, .. } = message {
+            observed_chunks.push(text.clone());
+        }
+        storytui::host::handle_host_message(
+            message,
+            &mut session.engine,
+            &mut session.app,
+            &session.pack,
+            &session.provider,
+            &session.config,
+            &session.save_store,
+            &session.tts,
+            &mut session.images,
+            &session.tx,
+            &mut session.cancellation,
+            &mut session.automation,
+        )
+        .await
+        .expect("handle_host_message");
+        assert!(
+            session.app.view.error.is_none(),
+            "unexpected error overlay: {:?}",
+            session.app.view.error
+        );
+        if is_chunk {
+            let backend = ratatui::backend::TestBackend::new(80, 24);
+            let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| session.app.render(frame, frame.area()))
+                .expect("render");
+            let buf = terminal.backend().buffer();
+            let mut text = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    text.push_str(buf[(x, y)].symbol());
+                }
+                text.push('\n');
+            }
+            rendered_during_translation_stream = text;
+        }
+    }
+
+    assert_eq!(
+        provider
+            .turn_stream_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "generate_turn_stream must never be called in EnTranslate mode"
+    );
+    assert_eq!(
+        provider
+            .translate_stream_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "translate_stream must run when stream_turns + supports_streaming are enabled"
+    );
+    assert_eq!(
+        observed_chunks,
+        vec![narration_ko.to_string()],
+        "Korean WriterChunks must arrive for the translation pass"
+    );
+    let compact: String = rendered_during_translation_stream
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        compact.contains("유나가카페창문을따라흐르는빗줄기를바라보다가,조용히의자를내민다."),
+        "the app's streaming display must render the Korean WriterChunks:\n{rendered_during_translation_stream}"
+    );
+    assert!(
+        !rendered_during_translation_stream.contains("Yuna watches")
+            && !compact.contains("Yunawatches"),
+        "English draft prose must never reach the streaming display"
+    );
+}
+
+#[tokio::test]
+async fn translation_failure_degrades_to_english_and_the_loop_continues() {
+    // Turn 1's translate() fails (one-shot gate + unadvertised capability):
+    // the failure must degrade — commit the English narration — rather than
+    // break the turn. Turn 2's translation then succeeds from the queue.
+    let opening_en = "The cafe hums quietly around two empty cups.";
+    let provider = Arc::new(
+        NamedMockProvider::new(
+            MockProvider::new("mock-en-degraded")
+                .with_capabilities(ProviderCapabilities {
+                    supports_structured_output: false,
+                    supports_director: false,
+                    supports_streaming: false,
+                    supports_translation: false,
+                })
+                .with(MockResponse::Draft(legal_draft(opening_en, 1)))
+                .with(MockResponse::Draft(legal_draft(
+                    "She finally looks up and meets your eyes.",
+                    1,
+                )))
+                .with_translation(TranslationResult {
+                    text: "유나가 마침내 고개를 들어 눈을 마주한다.".to_string(),
+                    usage: None,
+                }),
+            "mock-en-model",
+        )
+        // Turn 1's translation fails once (the capability is not advertised
+        // either, mirroring a translator-less provider); the queued Korean
+        // result then serves turn 2 to prove the loop recovered.
+        .with_fail_first_translation(ProviderError::UnsupportedCapability(
+            "translation".to_string(),
+        )),
+    );
+    let mut session = en_translate_host_loop(provider).await;
+
+    session.dispatch(EngineCommand::StartNewGame).await;
+    session.settle_until_idle().await;
+
+    // Degraded commit: the English narration landed as-is, nothing hangs, and
+    // the degradation is audited instead of surfaced as an error.
+    let entry = session.engine.game.history.last().expect("degraded commit");
+    assert_eq!(entry.turn, 1);
+    assert_eq!(entry.narration, opening_en);
+    assert!(entry.narration_source_en.is_none());
+    assert!(session.engine.pending.is_none(), "no hang after failure");
+    assert_eq!(
+        session.app.story_notice(),
+        Some(storytui::host::TRANSLATION_DEGRADED_NOTICE),
+        "non-blocking Korean notice surfaced on degraded commit"
+    );
+    assert!(
+        session
+            .engine
+            .audit_tail
+            .iter()
+            .any(|entry| entry.reason_code.as_deref() == Some("translation_degraded")),
+        "the degraded turn is audited: {:?}",
+        session.engine.audit_tail
+    );
+
+    // The loop keeps playing: the next turn translates normally (the script
+    // now queues a Korean result), proving the failure left no stuck state.
+    session
+        .dispatch(EngineCommand::SubmitChoice {
+            choice_id: "choice-0".to_string(),
+        })
+        .await;
+    session.settle_until_idle().await;
+    let entry = session
+        .engine
+        .game
+        .history
+        .last()
+        .expect("turn 2 committed");
+    assert_eq!(entry.turn, 2);
+    assert_eq!(entry.narration, "유나가 마침내 고개를 들어 눈을 마주한다.");
+    assert_eq!(
+        entry.narration_source_en.as_deref(),
+        Some("She finally looks up and meets your eyes.")
+    );
+    assert_eq!(
+        session.app.story_notice(),
+        None,
+        "degraded notice clears after the next successful turn"
+    );
+    assert!(session.app.view.error.is_none(), "the loop never broke");
 }

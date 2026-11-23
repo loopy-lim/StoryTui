@@ -289,6 +289,7 @@ fn deterministic_draft(i: u32, primary: CharacterId) -> GeneratedTurnDraft {
             source_history_ids: vec![],
         },
         usage: None,
+        narration_source_en: None,
     }
 }
 

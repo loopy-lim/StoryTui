@@ -16,8 +16,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use story_model::{
-    GeneratedTurnDraft, ProviderCapabilities, ProviderError, ProviderHealth, TurnRequest,
+    GeneratedTurnDraft, ProviderCapabilities, ProviderError, ProviderHealth, TranslationRequest,
+    TranslationResult, TurnRequest, WriterEvent,
 };
+use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 use crate::provider::LlmProvider;
@@ -64,6 +66,7 @@ pub enum MockResponse {
 pub struct MockProvider {
     id: String,
     queue: Mutex<VecDeque<MockResponse>>,
+    translations: Mutex<VecDeque<TranslationResult>>,
     health: ProviderHealth,
     caps: ProviderCapabilities,
 }
@@ -75,11 +78,13 @@ impl MockProvider {
         Self {
             id: id.to_string(),
             queue: Mutex::new(VecDeque::new()),
+            translations: Mutex::new(VecDeque::new()),
             health: ProviderHealth::Ready,
             caps: ProviderCapabilities {
                 supports_structured_output: false,
                 supports_director: false,
                 supports_streaming: false,
+                supports_translation: false,
             },
         }
     }
@@ -88,6 +93,15 @@ impl MockProvider {
     #[must_use]
     pub fn with(mut self, response: MockResponse) -> Self {
         self.queue.get_mut().unwrap().push_back(response);
+        self
+    }
+
+    /// Builder: enqueue a scripted translation result (pushed to the back of
+    /// the FIFO translation queue, drained one per
+    /// [`MockProvider::translate`] / [`MockProvider::translate_stream`] call).
+    #[must_use]
+    pub fn with_translation(mut self, result: TranslationResult) -> Self {
+        self.translations.get_mut().unwrap().push_back(result);
         self
     }
 
@@ -108,6 +122,14 @@ impl MockProvider {
     /// Pop the next scripted response, or `None` if the queue is empty.
     fn pop(&self) -> Option<MockResponse> {
         self.queue.lock().expect("mock queue poisoned").pop_front()
+    }
+
+    /// Pop the next scripted translation, or `None` if the queue is empty.
+    fn pop_translation(&self) -> Option<TranslationResult> {
+        self.translations
+            .lock()
+            .expect("mock translation queue poisoned")
+            .pop_front()
     }
 }
 
@@ -153,6 +175,41 @@ impl LlmProvider for MockProvider {
                 "malformed mock body".to_string(),
             )),
         }
+    }
+
+    async fn translate(
+        &self,
+        _request: TranslationRequest,
+        _cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        // Empty queue = "this mock does not do translation" — the capability
+        // default mirrors that, and the engine degrades gracefully.
+        self.pop_translation()
+            .ok_or_else(|| ProviderError::UnsupportedCapability("translation".to_string()))
+    }
+
+    async fn translate_stream(
+        &self,
+        _request: TranslationRequest,
+        sink: Sender<WriterEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<TranslationResult, ProviderError> {
+        // Empty queue = "this mock does not do translation" — same contract
+        // as the non-streaming path, with the stream-specific capability tag.
+        let result = self.pop_translation().ok_or_else(|| {
+            ProviderError::UnsupportedCapability("translation_streaming".to_string())
+        })?;
+        // Scripted results carry no deltas: surface the full text as one
+        // chunk plus the final Done event, mirroring the real streaming
+        // contract (chunks in order, then a terminal event).
+        let _ = sink.try_send(WriterEvent::Chunk {
+            text: result.text.clone(),
+        });
+        let _ = sink.try_send(WriterEvent::Done {
+            usage: result.usage.clone(),
+            finish_reason: Some("stop".to_string()),
+        });
+        Ok(result)
     }
 }
 

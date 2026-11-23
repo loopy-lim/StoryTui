@@ -23,3 +23,8 @@ pub mod summary;
 pub mod tests_support;
 pub mod validator;
 pub mod writer;
+
+// Crate-root re-export: the narration-language knob crosses every layer
+// (engine state, prompts, host config), so consumers should not have to reach
+// into the engine module for it.
+pub use crate::engine::NarrationLanguage;

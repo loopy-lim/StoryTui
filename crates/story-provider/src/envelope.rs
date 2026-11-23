@@ -12,7 +12,9 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::config::MaxTokensField;
-use story_model::{ChatMessage, DirectorRequest, TokenUsage, TurnRequest, WriterRequest};
+use story_model::{
+    ChatMessage, DirectorRequest, TokenUsage, TranslationRequest, TurnRequest, WriterRequest,
+};
 
 /// OpenAI chat-completions request body.
 ///
@@ -236,6 +238,36 @@ impl ChatCompletionRequest {
             stream_options: None,
             response_format: None,
             // WriterRequest has no per-request penalty overrides yet.
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            repetition_penalty: 1.0,
+            dry_multiplier: 0.0,
+            dry_base: 0.0,
+            dry_allowed_length: 0,
+            dry_penalty_range: 0,
+        }
+    }
+
+    /// Build an envelope for a plain-prose translation request (EN-first
+    /// narration pipeline). The engine authors the messages and they pass
+    /// through verbatim; no `response_format` — the model returns translated
+    /// prose, not JSON. Non-streaming by default; the streaming translation
+    /// path sets `stream`/`stream_options` on the assembled body. Sampler
+    /// values here are placeholders the provider overrides from its runtime
+    /// config (see `assemble_translate_body`), mirroring [`Self::from_turn`].
+    pub fn from_translation(req: &TranslationRequest, model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            messages: req.messages.clone(),
+            temperature: 0.0,
+            top_p: 0.0,
+            top_k: 0,
+            max_tokens: req.max_tokens,
+            max_tokens_field: MaxTokensField::MaxTokens,
+            stream: false,
+            stream_options: None,
+            response_format: None,
+            // TranslationRequest has no per-request penalty overrides.
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             repetition_penalty: 1.0,

@@ -1779,6 +1779,7 @@ mod tests {
             save_dir,
             player: PlayerProfile::default(),
             use_director_writer: false,
+            narration_language: story_core::NarrationLanguage::Ko,
             pack_dir: PathBuf::from("."),
             source_path: None,
         }
