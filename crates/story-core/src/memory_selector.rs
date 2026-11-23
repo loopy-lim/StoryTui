@@ -542,10 +542,7 @@ pub fn is_absolute(m: &MemoryEntry, ctx: &SelectionContext) -> bool {
             _ => {}
         }
     }
-    if explicit_reference_value(m, ctx) == 1 {
-        return true;
-    }
-    false
+    explicit_reference_value(m, ctx) == 1
 }
 
 // ---------------------------------------------------------------------------

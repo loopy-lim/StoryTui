@@ -652,7 +652,9 @@ fn world_md(scenario: &str, character_name: &str, enrichment: &CharacterEnrichme
         enrichment.long_term_desire
     ));
     if enrichment.secrets.is_empty() {
-        out.push_str("- **비밀:** (카드에서 비밀 단서를 찾지 못함 — 수동으로 secrets를 보강하세요)\n");
+        out.push_str(
+            "- **비밀:** (카드에서 비밀 단서를 찾지 못함 — 수동으로 secrets를 보강하세요)\n",
+        );
     } else {
         out.push_str("- **비밀 후보:**\n");
         for secret in &enrichment.secrets {

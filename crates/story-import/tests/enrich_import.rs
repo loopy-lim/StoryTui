@@ -27,7 +27,8 @@ fn json_card_enrichment_feeds_lead_ladder() {
     std::fs::write(&card_path, secret_card_json()).expect("card");
     let out_dir = temp.path().join("packs/mira");
 
-    let output = import_card(&card_path, Some(&out_dir), &ImportOptions::default()).expect("import");
+    let output =
+        import_card(&card_path, Some(&out_dir), &ImportOptions::default()).expect("import");
     assert!(output.report.loader_verified);
 
     let characters = std::fs::read_to_string(out_dir.join("characters.toml")).expect("characters");
@@ -43,8 +44,7 @@ fn json_card_enrichment_feeds_lead_ladder() {
         "expected a secret line: {characters}"
     );
     assert!(
-        characters.contains("current_goal")
-            && !characters.contains("current_goal = \"\""),
+        characters.contains("current_goal") && !characters.contains("current_goal = \"\""),
         "current_goal must be non-empty: {characters}"
     );
     assert!(
@@ -117,8 +117,10 @@ fn import_inbox_imports_cards_and_skips_existing() {
     assert_eq!(again.errors.len(), 2);
 
     // --force re-imports.
-    let mut force = ImportOptions::default();
-    force.force = true;
+    let force = ImportOptions {
+        force: true,
+        ..Default::default()
+    };
     std::env::set_current_dir(temp.path()).expect("chdir");
     let forced = import_inbox(&inbox, &force).expect("force inbox");
     let _ = std::env::set_current_dir(&prev);

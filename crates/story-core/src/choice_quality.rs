@@ -1172,10 +1172,8 @@ mod tests {
     fn scene_stuck_without_situation_choice_is_hard_reject() {
         let pack = crate::tests_support::sample_pack();
         let mut game = crate::engine::EngineState::initial(&pack).game;
-        game.numbers.insert(
-            "__storytui.narrative.same_scene_streak".to_string(),
-            3,
-        );
+        game.numbers
+            .insert("__storytui.narrative.same_scene_streak".to_string(), 3);
         let choices = vec![
             choice(
                 "유나에게 솔직히 사과한다",

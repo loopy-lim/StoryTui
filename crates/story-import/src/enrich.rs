@@ -16,11 +16,7 @@ pub struct CharacterEnrichment {
 }
 
 /// Engine loop-trap phrases that should always land in `avoid_phrases`.
-pub const LOOP_PHRASES: &[&str] = &[
-    "대답을 정해 두고 묻는",
-    "왜 지금 만나자고",
-    "As you know",
-];
+pub const LOOP_PHRASES: &[&str] = &["대답을 정해 두고 묻는", "왜 지금 만나자고", "As you know"];
 
 const SECRET_CUES: &[&str] = &[
     "비밀",
@@ -130,8 +126,7 @@ fn looks_secret(text: &str) -> bool {
 fn derive_current_goal(scenario: &str) -> String {
     let scenario = scenario.trim();
     if scenario.is_empty() {
-        return "플레이어와 숨긴 정보·관계 거리·장면 조건 중 하나를 실제로 바꾼다"
-            .to_string();
+        return "플레이어와 숨긴 정보·관계 거리·장면 조건 중 하나를 실제로 바꾼다".to_string();
     }
     let snippet = truncate_chars(scenario, GOAL_SCENARIO_CHARS);
     format!("시나리오 압력을 밀고 관계·정보를 한 단계 진전시킨다: {snippet}")
@@ -144,10 +139,9 @@ fn derive_long_term_desire(personality: &str) -> String {
     }
     // Last sentence of personality prose.
     let last = personality
-        .split(|c| c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？')
+        .split(['.', '!', '?', '。', '！', '？'])
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .last()
+        .rfind(|s| !s.is_empty())
         .unwrap_or(personality);
     let last = truncate_chars(last, 80);
     if last.chars().count() < 8 {
@@ -197,7 +191,7 @@ fn split_personality_hints(personality: &str) -> Vec<String> {
             // Also split dense prose on sentence boundaries when no bullets.
             if !raw.contains('-') && cleaned.chars().count() > 40 {
                 for sentence in cleaned
-                    .split(|c| c == '.' || c == '。' || c == '!' || c == '！')
+                    .split(['.', '。', '!', '！'])
                     .map(str::trim)
                     .filter(|s| s.chars().count() >= 4)
                 {
@@ -292,7 +286,7 @@ fn split_candidate_lines(text: &str) -> Vec<String> {
             continue;
         }
         let mut sentences: Vec<String> = line
-            .split(|c| c == '.' || c == '。' || c == '!' || c == '！' || c == '?' || c == '？')
+            .split(['.', '。', '!', '！', '?', '？'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -317,7 +311,10 @@ fn strip_bullet(text: &str) -> String {
         .or_else(|| text.strip_prefix("• "))
         .or_else(|| text.strip_prefix("· "))
         .unwrap_or(text);
-    text.trim().trim_start_matches(['-', '*', '•', '·']).trim().to_string()
+    text.trim()
+        .trim_start_matches(['-', '*', '•', '·'])
+        .trim()
+        .to_string()
 }
 
 fn strip_macros(text: &str) -> String {

@@ -275,7 +275,10 @@ mod tests {
             summary.filled
         );
         assert!(
-            summary.filled.iter().any(|line| line.contains("secrets 1개")),
+            summary
+                .filled
+                .iter()
+                .any(|line| line.contains("secrets 1개")),
             "{:?}",
             summary.filled
         );

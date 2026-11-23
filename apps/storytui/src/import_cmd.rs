@@ -117,7 +117,14 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 usage()
             ));
         }
-        return run_inbox(&inbox_dir, options, normalize, provider_config, provider_name).await;
+        return run_inbox(
+            &inbox_dir,
+            options,
+            normalize,
+            provider_config,
+            provider_name,
+        )
+        .await;
     }
 
     if cards.is_empty() {
@@ -178,12 +185,7 @@ async fn run_inbox(
     let mut result = story_import::import_inbox(inbox_dir, &options)?;
     if normalize {
         for output in &mut result.ok {
-            apply_normalize(
-                output,
-                provider_config.as_deref(),
-                provider_name.as_deref(),
-            )
-            .await?;
+            apply_normalize(output, provider_config.as_deref(), provider_name.as_deref()).await?;
         }
     }
     for output in &result.ok {
@@ -260,12 +262,9 @@ async fn apply_normalize(
     let provider = OpenAiCompatibleProvider::new(selected)
         .map_err(|e| format!("프로바이더를 만들지 못했습니다: {e}"))?;
     println!("Director 정규화 중… (생성 1회)");
-    let summary = story_import::normalize::normalize_pack(
-        &output.pack_dir,
-        &provider,
-        &mut output.report,
-    )
-    .await;
+    let summary =
+        story_import::normalize::normalize_pack(&output.pack_dir, &provider, &mut output.report)
+            .await;
     if summary.applied {
         println!("  정규화: {}", summary.filled.join(", "));
     }
@@ -285,7 +284,11 @@ fn print_single_summary(output: &story_import::ImportOutput) {
     if report.lorebook_entries > 0 {
         println!("  로어북 엔트리: {}개", report.lorebook_entries);
     }
-    for mapped in report.mapped.iter().filter(|line| line.starts_with("enrich ") || line.contains("second-location")) {
+    for mapped in report
+        .mapped
+        .iter()
+        .filter(|line| line.starts_with("enrich ") || line.contains("second-location"))
+    {
         println!("  · {mapped}");
     }
     for warning in &report.warnings {
@@ -339,6 +342,7 @@ fn seed_chat_history(
             choices: Vec::new(),
             applied_patch: story_model::StatePatch::default(),
             generation_id: story_model::uuid::Uuid::new_v4(),
+            narration_source_en: None,
         })
         .collect();
     let turn_count = entries.len();

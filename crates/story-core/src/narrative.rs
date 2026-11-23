@@ -103,13 +103,9 @@ pub fn advance_after_accept(game: &mut GameState, pack: &StoryPack, selected: Op
             .insert(RECENT_CHOICE_LABELS.to_string(), labels.join("|"));
     }
 
-    let scene_changed = game
-        .history
-        .last()
-        .is_some_and(|entry| {
-            entry.applied_patch.next_location.is_some()
-                || entry.applied_patch.next_time_slot.is_some()
-        });
+    let scene_changed = game.history.last().is_some_and(|entry| {
+        entry.applied_patch.next_location.is_some() || entry.applied_patch.next_time_slot.is_some()
+    });
     let streak = if scene_changed {
         0
     } else {
@@ -297,7 +293,8 @@ fn unfinished_progress_flags(game: &GameState, pack: &StoryPack) -> Vec<&'static
     {
         out.push("mentioned_returned_letters");
     }
-    if pack_tracks_flag(pack, "asked_about_departure") && !flag_is_true(game, "asked_about_departure")
+    if pack_tracks_flag(pack, "asked_about_departure")
+        && !flag_is_true(game, "asked_about_departure")
     {
         out.push("asked_about_departure");
     }
@@ -369,10 +366,7 @@ fn lead_agenda_theme(game: &GameState, pack: &StoryPack, kind: LeadKind) -> Stri
             if unfinished.is_empty() {
                 "push toward unresolved event flags with concrete speech".to_string()
             } else {
-                format!(
-                    "push flags via concrete speech: {}",
-                    unfinished.join("; ")
-                )
+                format!("push flags via concrete speech: {}", unfinished.join("; "))
             }
         }
         LeadKind::HardDeadline => {
@@ -497,6 +491,7 @@ mod tests {
             choices: Vec::new(),
             applied_patch: patch,
             generation_id: story_model::uuid::Uuid::nil(),
+            narration_source_en: None,
         }
     }
 
@@ -504,8 +499,7 @@ mod tests {
     fn same_scene_streak_increments_without_location_or_time_patch() {
         let pack = crate::tests_support::sample_pack();
         let mut game = crate::engine::EngineState::initial(&pack).game;
-        game.history
-            .push(history_with_patch(StatePatch::default()));
+        game.history.push(history_with_patch(StatePatch::default()));
         let selected = Choice {
             id: "ask".into(),
             label: "유나에게 솔직히 묻는다".into(),
@@ -524,8 +518,7 @@ mod tests {
             vec!["유나에게 솔직히 묻는다".to_string()]
         );
 
-        game.history
-            .push(history_with_patch(StatePatch::default()));
+        game.history.push(history_with_patch(StatePatch::default()));
         advance_after_accept(&mut game, &pack, Some(&selected));
         assert_eq!(same_scene_streak(&game), 2);
     }
@@ -534,10 +527,11 @@ mod tests {
     fn same_scene_streak_resets_when_last_history_moves_location() {
         let pack = crate::tests_support::sample_pack();
         let mut game = crate::engine::EngineState::initial(&pack).game;
-        game.numbers
-            .insert(SAME_SCENE_STREAK.to_string(), 4);
-        let mut patch = StatePatch::default();
-        patch.next_location = Some(LocationId("loc-rooftop".to_string()));
+        game.numbers.insert(SAME_SCENE_STREAK.to_string(), 4);
+        let patch = StatePatch {
+            next_location: Some(LocationId("loc-rooftop".to_string())),
+            ..Default::default()
+        };
         game.history.push(history_with_patch(patch));
 
         advance_after_accept(&mut game, &pack, None);

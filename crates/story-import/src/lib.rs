@@ -91,10 +91,7 @@ pub fn import_card(
 /// packs are skipped unless [`ImportOptions::force`] is set.
 pub fn import_inbox(dir: &Path, options: &ImportOptions) -> Result<InboxImportResult, String> {
     if !dir.is_dir() {
-        return Err(format!(
-            "인박스 디렉터리가 아닙니다: {}",
-            dir.display()
-        ));
+        return Err(format!("인박스 디렉터리가 아닙니다: {}", dir.display()));
     }
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| format!("인박스를 읽지 못했습니다 ({}): {e}", dir.display()))?

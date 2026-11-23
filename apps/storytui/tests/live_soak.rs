@@ -75,6 +75,7 @@ fn live_config(url: &str, model: &str, save_dir: PathBuf, two_stage: bool) -> Ru
         player: PlayerProfile::default(),
         source_path: None,
         use_director_writer: two_stage,
+        narration_language: story_core::NarrationLanguage::Ko,
         base_sampling: (0.75, 0.92, 40),
     }
 }
@@ -383,7 +384,12 @@ impl LiveSession {
 
         // Full dump for deep review.
         let mut full = String::new();
-        writeln!(&mut full, "# Full narration dump ({} turns)\n", history.len()).unwrap();
+        writeln!(
+            &mut full,
+            "# Full narration dump ({} turns)\n",
+            history.len()
+        )
+        .unwrap();
         for entry in history {
             writeln!(
                 &mut full,
@@ -718,8 +724,7 @@ async fn live_hundred_turn_soak_rainy_reunion() {
             .await;
         } else {
             let streak = story_core::narrative::same_scene_streak(&s.engine.game);
-            let rotate_idx =
-                ((step as usize).saturating_sub(1)) % s.app.view.choices.len();
+            let rotate_idx = ((step as usize).saturating_sub(1)) % s.app.view.choices.len();
             let cid = if streak >= story_core::narrative::SCENE_STREAK_FORCE {
                 s.engine
                     .game
@@ -727,9 +732,7 @@ async fn live_hundred_turn_soak_rainy_reunion() {
                     .last()
                     .into_iter()
                     .flat_map(|entry| entry.choices.iter())
-                    .find(|choice| {
-                        story_core::narrative::classify_choice(choice) == "situation"
-                    })
+                    .find(|choice| story_core::narrative::classify_choice(choice) == "situation")
                     .map(|choice| choice.id.clone())
                     .unwrap_or_else(|| s.app.view.choices[rotate_idx].id.clone())
             } else {
