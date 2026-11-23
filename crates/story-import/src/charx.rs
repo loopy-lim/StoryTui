@@ -13,6 +13,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use crate::card::{AvatarImage, CardAsset, ParsedCard, parse_card_json};
+use crate::risum::{decode_risum, normalize_risum_lore};
 
 /// Decompressed-size cap for entries we unpack. The spec lets applications
 /// reject oversized files, and the pack can only carry a card JSON and an
@@ -28,20 +29,29 @@ pub fn parse_charx(bytes: &[u8]) -> Result<ParsedCard, String> {
 
     let card_text = read_card_json(&mut archive)?;
     let mut parsed = parse_card_json(&card_text)?;
-    resolve_embeded_avatar(&mut parsed, &mut archive);
-    resolve_embeded_background(&mut parsed, &mut archive);
+    let mut consumed: Vec<String> = Vec::new();
+    if let Some(path) = resolve_embeded_avatar(&mut parsed, &mut archive) {
+        consumed.push(path);
+    }
+    if let Some(path) = resolve_embeded_background(&mut parsed, &mut archive) {
+        consumed.push(path);
+    }
+    if let Some(path) = resolve_module_risum(&mut parsed, &mut archive) {
+        consumed.push(path);
+    }
     // Count the assets the pack could not carry, now that avatar and
-    // background have been consumed.
-    let consumed = usize::from(parsed.canonical.avatar.is_some())
+    // background have been consumed. `module.risum` is not a card asset, so
+    // it is excluded from this count (it has its own notes).
+    let asset_consumed = usize::from(parsed.canonical.avatar.is_some())
         + usize::from(parsed.canonical.background.is_some());
-    let others = parsed.card_data.assets.len().saturating_sub(consumed);
+    let others = parsed.card_data.assets.len().saturating_sub(asset_consumed);
     if others > 0 {
         parsed.notes.push((
             "assets".to_string(),
             format!("아바타·배경 외 CHARX 자산 {others}개는 미지원 (원본 card.json에 보존)"),
         ));
     }
-    note_container_files(&mut parsed, &mut archive);
+    note_container_files(&mut parsed, &mut archive, &consumed);
     Ok(parsed)
 }
 
@@ -98,11 +108,11 @@ fn read_zip_text<R: Read>(file: &mut zip::read::ZipFile<'_, R>) -> Result<String
 fn resolve_embeded_avatar<R: Read + Seek>(
     parsed: &mut ParsedCard,
     archive: &mut zip::ZipArchive<R>,
-) {
+) -> Option<String> {
     // A data-URI avatar already extracted wins, matching the PNG-path
     // convention where the embedded data is primary.
     if parsed.canonical.avatar.is_some() {
-        return;
+        return None;
     }
     let candidates: Vec<&CardAsset> = parsed
         .card_data
@@ -110,17 +120,12 @@ fn resolve_embeded_avatar<R: Read + Seek>(
         .iter()
         .filter(|asset| asset.uri.starts_with("embeded://") && asset.is_avatar())
         .collect();
-    let Some(asset) = candidates
+    let asset = candidates
         .iter()
         .find(|asset| asset.name.eq_ignore_ascii_case("main"))
         .or_else(|| candidates.first())
-        .copied()
-    else {
-        return;
-    };
-    let Some(path) = asset.uri.strip_prefix("embeded://").map(str::to_string) else {
-        return;
-    };
+        .copied()?;
+    let path = asset.uri.strip_prefix("embeded://")?.to_string();
 
     // The "external URI" note parse_card_json left behind no longer applies.
     parsed
@@ -132,7 +137,7 @@ fn resolve_embeded_avatar<R: Read + Seek>(
             "assets.avatar".to_string(),
             format!("embeded:// 경로를 CHARX에서 찾지 못했습니다 ({path}) — 아바타 생략"),
         ));
-        return;
+        return None;
     };
     parsed.canonical.avatar = Some(AvatarImage {
         bytes,
@@ -142,6 +147,7 @@ fn resolve_embeded_avatar<R: Read + Seek>(
         "assets.avatar".to_string(),
         "CHARX embeded:// 자산에서 아바타를 복원했습니다".to_string(),
     ));
+    Some(entry_path)
 }
 
 /// Resolve the background scene image from `embeded://` asset URIs: the V3
@@ -150,9 +156,9 @@ fn resolve_embeded_avatar<R: Read + Seek>(
 fn resolve_embeded_background<R: Read + Seek>(
     parsed: &mut ParsedCard,
     archive: &mut zip::ZipArchive<R>,
-) {
+) -> Option<String> {
     if parsed.canonical.background.is_some() {
-        return;
+        return None;
     }
     let candidates: Vec<&CardAsset> = parsed
         .card_data
@@ -165,12 +171,8 @@ fn resolve_embeded_background<R: Read + Seek>(
                 && is_image_path(asset.uri.strip_prefix("embeded://").unwrap_or(&asset.uri))
         })
         .collect();
-    let Some(asset) = candidates.first().copied() else {
-        return;
-    };
-    let Some(path) = asset.uri.strip_prefix("embeded://").map(str::to_string) else {
-        return;
-    };
+    let asset = candidates.first().copied()?;
+    let path = asset.uri.strip_prefix("embeded://")?.to_string();
 
     // The "external URI" note parse_card_json left behind no longer applies.
     parsed
@@ -182,7 +184,7 @@ fn resolve_embeded_background<R: Read + Seek>(
             "assets.background".to_string(),
             format!("embeded:// 경로를 CHARX에서 찾지 못했습니다 ({path}) — 배경 생략"),
         ));
-        return;
+        return None;
     };
     parsed.canonical.background = Some(AvatarImage {
         bytes,
@@ -192,12 +194,78 @@ fn resolve_embeded_background<R: Read + Seek>(
         "assets.background".to_string(),
         "CHARX embeded:// 자산에서 배경 이미지를 복원했습니다".to_string(),
     ));
+    Some(entry_path)
+}
+
+/// Recover the RisuAI global lorebook from the container's `module.risum`.
+/// RisuAI's exporter moves the character's global lore, regex display
+/// scripts and trigger scripts out of `card.json` into this binary entry —
+/// dropping it would silently lose world info. The lorebook is normalized
+/// and merged by the scaffold; regex/trigger scripts are counted and left to
+/// the preserved original (the pack has no runtime script stage).
+fn resolve_module_risum<R: Read + Seek>(
+    parsed: &mut ParsedCard,
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
+    let (bytes, entry_path) = read_entry(archive, "module.risum")?;
+    let module = match decode_risum(&bytes) {
+        Ok(module) => module,
+        Err(error) => {
+            parsed.notes.push((
+                "risum".to_string(),
+                format!("module.risum을 해석하지 못했습니다 — {error} (원본 보존)"),
+            ));
+            return Some(entry_path);
+        }
+    };
+    let regex_count = module.regex.len();
+    let trigger_count = module.trigger_count.len();
+    let (book, lore_notes) = normalize_risum_lore(&module);
+    for (subject, reason) in lore_notes {
+        parsed.notes.push((subject, reason));
+    }
+    if book.entries.is_empty() {
+        parsed.notes.push((
+            "risum".to_string(),
+            format!(
+                "module.risum에 가져올 로어가 없습니다 (정규식 {regex_count}개·트리거 {trigger_count}개는 미실행, 원본 보존)"
+            ),
+        ));
+        return Some(entry_path);
+    }
+    let lore_count = book.entries.len();
+    parsed.risum_book = Some(book);
+    parsed.notes.push((
+        "risum".to_string(),
+        format!("module.risum에서 글로벌 로어 {lore_count}개를 복구했습니다"),
+    ));
+    if regex_count + trigger_count > 0 {
+        parsed.notes.push((
+            "risum".to_string(),
+            format!(
+                "정규식 스크립트 {regex_count}개·트리거 스크립트 {trigger_count}개는 실행하지 않습니다 (원본 .charx에 보존)"
+            ),
+        ));
+    }
+    Some(entry_path)
 }
 
 /// Report container files the pack cannot carry (Risu modules, RisuAI
 /// x_meta, extra assets): the policy is recorded reduction, never silent
 /// loss. The untouched `.charx` itself is the preservation medium.
-fn note_container_files<R: Read + Seek>(parsed: &mut ParsedCard, archive: &mut zip::ZipArchive<R>) {
+fn note_container_files<R: Read + Seek>(
+    parsed: &mut ParsedCard,
+    archive: &mut zip::ZipArchive<R>,
+    consumed: &[String],
+) {
+    let consumed_norm: Vec<String> = consumed
+        .iter()
+        .map(|path| {
+            path.trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_ascii_lowercase()
+        })
+        .collect();
     let mut others: Vec<String> = Vec::new();
     for index in 0..archive.len() {
         let Ok(file) = archive.by_index(index) else {
@@ -207,7 +275,11 @@ fn note_container_files<R: Read + Seek>(parsed: &mut ParsedCard, archive: &mut z
             continue;
         };
         let name = name.trim_end_matches('/');
-        if name != "card.json" {
+        let normalized = name
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if name != "card.json" && !consumed_norm.contains(&normalized) {
             others.push(name.to_string());
         }
     }
@@ -442,16 +514,101 @@ mod tests {
             ("card.json", CARD_JSON.as_bytes()),
             ("assets/icon/images/avatar.png", b"fakepng"),
             ("module.risum", b"risu-module"),
+            ("assets/other/extra.txt", b"extra"),
         ]);
         let parsed = parse_charx(&bytes).expect("charx");
+        // module.risum is consumed (decode fails on junk, but it is no longer
+        // "unsupported container junk") — only extra.txt remains.
         assert!(
             parsed
                 .notes
                 .iter()
                 .any(|(subject, reason)| subject == "container"
-                    && reason.contains("module.risum")
-                    && reason.contains("2개")),
+                    && reason.contains("1개")
+                    && reason.contains("extra.txt")),
             "container note missing: {:?}",
+            parsed.notes
+        );
+    }
+
+    /// Build a real module.risum binary (rpack-encoded JSON) for e2e tests.
+    fn build_risum(json: &str) -> Vec<u8> {
+        let mut encode = [0_u8; 256];
+        for (original, substituted) in crate::risum::RPACK_DECODE.iter().enumerate() {
+            encode[*substituted as usize] = original as u8;
+        }
+        let payload: Vec<u8> = json
+            .as_bytes()
+            .iter()
+            .map(|b| encode[*b as usize])
+            .collect();
+        let mut bytes = vec![0x6F, 0x00];
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes.push(0x00);
+        bytes
+    }
+
+    #[test]
+    fn module_risum_recovers_global_lore() {
+        let module = build_risum(
+            r#"{"type":"risuModule","module":{"name":"세계관 모듈","lorebook":[
+                {"key":"마법, 주문","insertorder":30,"comment":"마법 체계",
+                 "content":"주문은 대가를 요구한다.","mode":"normal"}
+            ],"regex":[{"comment":"정리"}],"trigger":[]}}"#,
+        );
+        let bytes = build_zip(&[
+            ("card.json", CARD_JSON.as_bytes()),
+            ("module.risum", &module),
+        ]);
+        let parsed = parse_charx(&bytes).expect("charx");
+        let book = parsed.risum_book.as_ref().expect("risum book");
+        assert_eq!(book.entries.len(), 1);
+        assert_eq!(
+            book.entries[0].keys,
+            vec!["마법".to_string(), "주문".to_string()]
+        );
+        assert_eq!(book.entries[0].content, "주문은 대가를 요구한다.");
+        assert!(
+            parsed
+                .notes
+                .iter()
+                .any(|(subject, reason)| subject == "risum" && reason.contains("복구")),
+            "recovery note missing: {:?}",
+            parsed.notes
+        );
+        assert!(
+            parsed
+                .notes
+                .iter()
+                .any(|(subject, reason)| subject == "risum" && reason.contains("실행하지 않습니다")),
+            "regex note missing: {:?}",
+            parsed.notes
+        );
+        // The consumed module is not double-reported as container junk.
+        assert!(
+            !parsed
+                .notes
+                .iter()
+                .any(|(subject, _)| subject == "container")
+        );
+    }
+
+    #[test]
+    fn undecodable_module_risum_is_reported_not_fatal() {
+        let bytes = build_zip(&[
+            ("card.json", CARD_JSON.as_bytes()),
+            ("module.risum", b"junk-not-a-module"),
+        ]);
+        let parsed = parse_charx(&bytes).expect("charx");
+        assert!(parsed.risum_book.is_none());
+        assert!(
+            parsed
+                .notes
+                .iter()
+                .any(|(subject, reason)| subject == "risum"
+                    && reason.contains("해석하지 못했습니다")),
+            "decode-failure note missing: {:?}",
             parsed.notes
         );
     }

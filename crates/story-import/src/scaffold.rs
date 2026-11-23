@@ -115,7 +115,12 @@ pub fn emit_pack(
     }
 
     // --- merge books ----------------------------------------------------------
-    let lorebook = merge_books(card.book.as_ref(), sidecar_book, report);
+    let lorebook = merge_books(
+        card.book.as_ref(),
+        parsed.risum_book.as_ref(),
+        sidecar_book,
+        report,
+    );
 
     // --- deterministic lead-ladder enrichment ---------------------------------
     let lore_texts = lore_contents_for_enrich(&lorebook);
@@ -328,6 +333,7 @@ fn truncate_tokens(text: &str, limit: usize) -> String {
 /// Merge the embedded book with the optional sidecar World Info.
 fn merge_books(
     embedded: Option<&NormalizedBook>,
+    risum: Option<&NormalizedBook>,
     sidecar: Option<NormalizedBook>,
     report: &mut ImportReport,
 ) -> Lorebook {
@@ -342,6 +348,16 @@ fn merge_books(
             lorebook.token_budget = budget;
         }
         lorebook.entries.extend(embedded.entries.iter().cloned());
+    }
+    if let Some(risum) = risum {
+        if lorebook.name.is_empty() {
+            lorebook.name = risum.name.clone();
+        }
+        report.note_approximation(&format!(
+            "module.risum 글로벌 로어 {}개 엔트리를 로어북에 병합했습니다",
+            risum.entries.len()
+        ));
+        lorebook.entries.extend(risum.entries.iter().cloned());
     }
     if let Some(sidecar) = sidecar {
         if lorebook.name.is_empty() {

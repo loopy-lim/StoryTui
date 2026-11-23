@@ -26,6 +26,9 @@ pub struct ParsedCard {
     /// Parse-time report notes (book approximations, avatar issues) as
     /// `(subject, reason)` pairs, folded into the scaffold report.
     pub notes: Vec<(String, String)>,
+    /// Global lorebook recovered from a RisuAI `module.risum` container entry
+    /// (`.charx` only); merged into the pack book by the scaffold.
+    pub risum_book: Option<NormalizedBook>,
     /// The original card JSON, preserved byte-for-byte in the pack.
     pub raw: serde_json::Value,
     /// Detected spec label for the report (`chara_card_v2`, `v1`, ...).
@@ -156,6 +159,7 @@ pub fn parse_card_json(text: &str) -> Result<ParsedCard, String> {
         canonical,
         card_data: card,
         notes,
+        risum_book: None,
         raw,
         spec_label,
     })

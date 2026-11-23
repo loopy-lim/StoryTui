@@ -19,6 +19,7 @@ pub mod enrich;
 pub mod macros;
 pub mod normalize;
 pub mod report;
+pub mod risum;
 pub mod scaffold;
 pub mod worldinfo;
 

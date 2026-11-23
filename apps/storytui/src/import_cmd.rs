@@ -25,7 +25,9 @@ pub fn usage() -> String {
   --player-name NAME    {{user}} 매크로 치환에 쓸 호칭 (기본: 플레이어)
   --language TAG        story.toml 언어 태그 (기본: ko-KR)
   --lorebook PATH       병합할 World Info(로어북) JSON
-  --chat PATH           ST 채팅 내보내기(JSONL/객체)를 이력으로 저장 (카드 1개일 때만)
+  --chat PATH           ST/RisuAI 채팅 내보내기를 이력으로 저장 (카드 1개일 때만)
+                        · ST: JSONL 또는 객체(chat 배열)
+                        · RisuAI: risuChat/risuAllChats ver 2 JSON (채팅 1개 선택)
   --save-dir PATH       --chat 저장 슬롯 위치 (기본: saves)
   --normalize           Director 정규화 패스 실행 (생성 1회, 기본 OFF)
   --provider-config PATH  프로바이더 설정 TOML (기본: config/storytui*.toml)

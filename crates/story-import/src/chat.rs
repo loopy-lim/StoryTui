@@ -20,6 +20,9 @@ pub struct ImportedChatTurn {
 /// Parse a chat export. Report notes record skipped metadata lines and any
 /// trailing user message that has no character reply.
 pub fn parse_chat(text: &str, report: &mut ImportReport) -> Result<Vec<ImportedChatTurn>, String> {
+    if let Some(turns) = parse_risu_chat(text, report)? {
+        return Ok(turns);
+    }
     let messages = parse_messages(text)?;
     let mut pending_action: Option<String> = None;
     let mut turns = Vec::new();
@@ -66,6 +69,115 @@ pub fn parse_chat(text: &str, report: &mut ImportReport) -> Result<Vec<ImportedC
         return Err("채팅 파일에서 캐릭터 메시지를 찾지 못했습니다".to_string());
     }
     Ok(turns)
+}
+
+/// Parse a RisuAI chat export (`exportChat`: `{"type":"risuChat","ver":2,
+/// "data":{"message":[{"role":"user"|"char","data":"…"}]}}`).
+/// `risuAllChats` carries an array of chats — the longest one is seeded,
+/// the rest are noted. Returns `Ok(None)` when the text is not Risu-shaped,
+/// so the SillyTavern path stays authoritative for ST files.
+fn parse_risu_chat(
+    text: &str,
+    report: &mut ImportReport,
+) -> Result<Option<Vec<ImportedChatTurn>>, String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return Ok(None);
+    };
+    let chat_type = value.get("type").and_then(serde_json::Value::as_str);
+    if !matches!(chat_type, Some("risuChat") | Some("risuAllChats")) {
+        return Ok(None);
+    }
+    let version = value.get("ver").and_then(serde_json::Value::as_i64);
+    if version != Some(2) {
+        return Err(format!(
+            "지원하지 않는 RisuAI 채팅 버전입니다 ({:?}) — ver 2만 지원합니다",
+            version.unwrap_or(0)
+        ));
+    }
+    let chats: Vec<serde_json::Value> = match chat_type {
+        Some("risuChat") => vec![
+            value
+                .get("data")
+                .cloned()
+                .ok_or("risuChat에 data가 없습니다")?,
+        ],
+        _ => serde_json::from_value(
+            value
+                .get("data")
+                .cloned()
+                .ok_or("risuAllChats에 data가 없습니다")?,
+        )
+        .map_err(|e| format!("risuAllChats의 대화 목록을 해석하지 못했습니다: {e}"))?,
+    };
+    let picked = chats
+        .iter()
+        .max_by_key(|chat| {
+            chat.get("message")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0)
+        })
+        .ok_or("risuAllChats에 대화가 없습니다")?;
+    if chats.len() > 1 {
+        report.note_approximation(&format!(
+            "RisuAI 대화 {}개 중 메시지가 가장 많은 대화를 시드로 사용했습니다",
+            chats.len()
+        ));
+    }
+    let messages = picked
+        .get("message")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("RisuAI 채팅에 message 배열이 없습니다")?;
+    let mut turns = Vec::new();
+    let mut pending_action: Option<String> = None;
+    let mut skipped = 0_usize;
+    for message in messages {
+        let text = message.get("data").and_then(serde_json::Value::as_str);
+        let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+            skipped += 1;
+            continue;
+        };
+        // Comments and disabled messages never reached the prompt in Risu;
+        // seeding them would rewrite history the user never played.
+        if message
+            .get("isComment")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || !matches!(
+                message.get("disabled"),
+                None | Some(serde_json::Value::Bool(false))
+            )
+        {
+            skipped += 1;
+            continue;
+        }
+        match message.get("role").and_then(serde_json::Value::as_str) {
+            Some("user") => match pending_action.as_mut() {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(text);
+                }
+                None => pending_action = Some(text.to_string()),
+            },
+            Some("char") => turns.push(ImportedChatTurn {
+                narration: text.to_string(),
+                player_action: pending_action.take(),
+            }),
+            _ => skipped += 1,
+        }
+    }
+    if pending_action.is_some() {
+        report.note_approximation("마지막 플레이어 메시지는 응답이 없어 생략했습니다");
+    }
+    if skipped > 0 {
+        report.note_approximation(&format!(
+            "메시지가 아닌 항목 {skipped}개 생략 (주석·비활성 메시지 등)"
+        ));
+    }
+    if turns.is_empty() {
+        return Err("RisuAI 채팅 파일에서 캐릭터 메시지를 찾지 못했습니다".to_string());
+    }
+    Ok(Some(turns))
 }
 
 /// Accept both shapes: a JSON object with a `chat` array, or JSONL lines.
@@ -175,5 +287,92 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("캐릭터 메시지"), "{error}");
+    }
+
+    #[test]
+    fn risu_chat_ver2_pairs_user_actions_with_char_replies() {
+        let mut report = report();
+        let text = r#"{
+            "type": "risuChat", "ver": 2,
+            "data": {"message": [
+                {"role": "user", "data": "오래됐지"},
+                {"role": "char", "data": "그래, 3년이야."},
+                {"role": "user", "data": "앉아도 될까"},
+                {"role": "user", "data": "피곤해서"},
+                {"role": "char", "data": "앉아요."},
+                {"role": "char", "data": "", "isComment": true},
+                {"role": "char", "data": "비홱성 메시지", "disabled": "allBefore"}
+            ]}
+        }"#;
+        let turns = parse_chat(text, &mut report).expect("parse");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].player_action.as_deref(), Some("오래됐지"));
+        assert_eq!(turns[0].narration, "그래, 3년이야.");
+        assert_eq!(
+            turns[1].player_action.as_deref(),
+            Some("앉아도 될까\n피곤해서")
+        );
+        assert_eq!(turns[1].narration, "앉아요.");
+        assert!(
+            report
+                .approximations
+                .iter()
+                .any(|note| note.contains("항목 2개")),
+            "{:?}",
+            report.approximations
+        );
+    }
+
+    #[test]
+    fn risu_all_chats_seeds_the_longest_conversation() {
+        let mut report = report();
+        let text = r#"{
+            "type": "risuAllChats", "ver": 2,
+            "data": [
+                {"message": [{"role": "char", "data": "짧은 대화"}]},
+                {"message": [
+                    {"role": "user", "data": "안녕"},
+                    {"role": "char", "data": "긴 대화의 시작"},
+                    {"role": "char", "data": "두 번째 장면"}
+                ]}
+            ]
+        }"#;
+        let turns = parse_chat(text, &mut report).expect("parse");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].narration, "긴 대화의 시작");
+        assert!(
+            report
+                .approximations
+                .iter()
+                .any(|note| note.contains("가장 많은 대화")),
+            "{:?}",
+            report.approximations
+        );
+    }
+
+    #[test]
+    fn risu_chat_ver1_is_rejected_with_guidance() {
+        let mut report = report();
+        let error = parse_chat(
+            r#"{"type": "risuChat", "ver": 1, "data": {"message": []}}"#,
+            &mut report,
+        )
+        .unwrap_err();
+        assert!(error.contains("버전"), "{error}");
+    }
+
+    #[test]
+    fn st_files_still_route_through_the_sillytavern_parser() {
+        let mut report = report();
+        // An ST object export must not be mistaken for a Risu one.
+        let text = concat!(
+            r#"{"chat": ["#,
+            r#"{"name":"You","is_user":true,"mes":"ST 유저"},"#,
+            r#"{"name":"미라","is_user":false,"mes":"ST 캐릭터"}"#,
+            "]}"
+        );
+        let turns = parse_chat(text, &mut report).expect("parse");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].narration, "ST 캐릭터");
     }
 }

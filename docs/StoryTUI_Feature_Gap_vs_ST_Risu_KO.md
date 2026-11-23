@@ -75,7 +75,7 @@
 
 | 기능 | StoryTui | SillyTavern 1.19 | RisuAI | 판정 |
 |---|---|---|---|---|
-| 카드 임포트 포맷 | 있음(V1/V2/V3·PNG/JSON·charx·c.ai) | 대등 | 대등(V3 주도) | 충족 |
+| 카드 임포트 포맷 | 있음(V1/V2/V3·PNG/JSON·charx·c.ai·module.risum 로어 복구·risuChat v2 시드) | 대등 | 대등(V3 주도) | 충족 |
 | 임포트 투명성(원본 보존+리포트) | 있음 | — | — | 강점(고유) |
 | 카드 편집기 | 없음 | 전 필드 | 기본+고급 | P2 |
 | 그룹챗 | 없음(group_only_greetings만 기록) | 턴 오더 4종 | 지원 | P2 |

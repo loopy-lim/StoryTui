@@ -63,6 +63,78 @@ fn charx_imports_to_a_loader_verified_pack() {
     assert!(report.contains("배경 자산"), "{report}");
 }
 
+/// rpack substitution inverse (encode side) so tests can forge RisuAI's
+/// `module.risum` binary exactly the way the app writes it.
+fn rpack_encode_table() -> [u8; 256] {
+    let mut encode = [0_u8; 256];
+    for (original, substituted) in story_import::risum::RPACK_DECODE.iter().enumerate() {
+        encode[*substituted as usize] = original as u8;
+    }
+    encode
+}
+
+fn build_risum(json: &str) -> Vec<u8> {
+    let encode = rpack_encode_table();
+    let payload: Vec<u8> = json
+        .as_bytes()
+        .iter()
+        .map(|b| encode[*b as usize])
+        .collect();
+    let mut bytes = vec![0x6F, 0x00];
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    bytes.push(0x00);
+    bytes
+}
+
+#[test]
+fn module_risum_global_lore_merges_into_the_pack_lorebook() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let card_json = r#"{
+        "spec": "chara_card_v3",
+        "data": {
+            "name": "세라핀",
+            "description": "숲의 약사",
+            "first_mes": "어서 오세요.",
+            "character_book": {
+                "name": "숲의 기록",
+                "entries": [
+                    {"keys": ["약초"], "content": "약초는 숲 북쪽에서 난다.", "enabled": true}
+                ]
+            }
+        }
+    }"#;
+    let module = build_risum(
+        r#"{"type":"risuModule","module":{"name":"세라핀 Module","lorebook":[
+            {"key":"마법","insertorder":20,"comment":"마법",
+             "content":"이 숲의 마법은 대가를 요구한다.","mode":"normal"},
+            {"key":"상시","insertorder":1,"content":"계절은 항상 가을이다.","mode":"constant"}
+        ],"regex":[],"trigger":[]}}"#,
+    );
+    let zip_bytes = build_zip(&[
+        ("card.json", card_json.as_bytes()),
+        ("module.risum", &module),
+    ]);
+    let card_path = temp.path().join("seraphine.charx");
+    std::fs::write(&card_path, &zip_bytes).expect("write charx");
+    let out_dir = temp.path().join("pack");
+
+    let output =
+        import_card(&card_path, Some(&out_dir), &ImportOptions::default()).expect("import");
+    assert!(output.report.loader_verified, "PackLoader self-check");
+    // 1 embedded + 2 recovered global entries.
+    assert_eq!(output.report.lorebook_entries, 3);
+    let lorebook = std::fs::read_to_string(out_dir.join("lorebook.toml")).expect("lorebook");
+    assert!(lorebook.contains("약초"), "{lorebook}");
+    assert!(lorebook.contains("이 숲의 마법은"), "{lorebook}");
+    assert!(lorebook.contains("risum-0"), "{lorebook}");
+    // The constant entry carries its flag through serialization.
+    assert!(lorebook.contains("상시"), "{lorebook}");
+    let report = std::fs::read_to_string(out_dir.join("import-report.md")).expect("report");
+    assert!(report.contains("글로벌 로어 2개"), "{report}");
+    assert!(report.contains("병합했습니다"), "{report}");
+}
+
 /// The real RisuRealm sample's background is a WEBP; prove the written file
 /// decodes with the same `image` decoder the host's scene-image path uses.
 #[test]
