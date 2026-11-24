@@ -12,6 +12,7 @@ A Korean interactive-fiction terminal UI powered by a local MLX LLM, written in 
 | `story-persistence` | `crates/story-persistence` | Story-pack loading, content-addressed cache, atomic save files, schema migrations. All filesystem IO isolated here. |
 | `story-tui` | `crates/story-tui` | `ratatui` + `crossterm` rendering, Korean text shaping, and the async event pump. |
 | `storytui` | `apps/storytui` | Binary entrypoint that wires the crates above into a running app. |
+| `story-nsh` | `apps/story-nsh` | The same engine as a Native Shell (NSH) app for desktop and mobile: library, story session, settings. |
 
 ## Status
 

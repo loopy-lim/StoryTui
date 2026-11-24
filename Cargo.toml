@@ -9,6 +9,7 @@ members = [
     "crates/story-tts",
     "crates/story-tui",
     "apps/storytui",
+    "apps/story-nsh",
 ]
 
 [workspace.package]

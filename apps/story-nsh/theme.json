@@ -1,0 +1,52 @@
+{
+  "cssVars": {
+    "theme": {
+      "radius": "0.625rem",
+      "font-sans": "system-ui, sans-serif"
+    },
+    "light": {
+      "background": "oklch(0.968 0.007 85)",
+      "foreground": "oklch(0.28 0.02 65)",
+      "card": "oklch(0.988 0.004 85)",
+      "card-foreground": "oklch(0.28 0.02 65)",
+      "popover": "oklch(0.99 0.003 85)",
+      "popover-foreground": "oklch(0.28 0.02 65)",
+      "primary": "oklch(0.51 0.105 62)",
+      "primary-foreground": "oklch(0.975 0.01 85)",
+      "secondary": "oklch(0.94 0.012 80)",
+      "secondary-foreground": "oklch(0.35 0.025 65)",
+      "muted": "oklch(0.945 0.008 82)",
+      "muted-foreground": "oklch(0.487 0.02 70)",
+      "accent": "oklch(0.93 0.022 78)",
+      "accent-foreground": "oklch(0.32 0.03 62)",
+      "destructive": "oklch(0.53 0.17 28)",
+      "border": "oklch(0.895 0.012 80)",
+      "input": "oklch(0.87 0.014 80)",
+      "ring": "oklch(0.58 0.09 65)",
+      "success": "oklch(0.50 0.10 155)",
+      "warning": "oklch(0.55 0.11 70)"
+    },
+    "dark": {
+      "background": "oklch(0.175 0.012 55)",
+      "foreground": "oklch(0.93 0.008 82)",
+      "card": "oklch(0.222 0.014 55)",
+      "card-foreground": "oklch(0.93 0.008 82)",
+      "popover": "oklch(0.235 0.014 55)",
+      "popover-foreground": "oklch(0.93 0.008 82)",
+      "primary": "oklch(0.80 0.115 78)",
+      "primary-foreground": "oklch(0.24 0.05 60)",
+      "secondary": "oklch(0.258 0.014 58)",
+      "secondary-foreground": "oklch(0.90 0.008 82)",
+      "muted": "oklch(0.258 0.014 58)",
+      "muted-foreground": "oklch(0.716 0.018 75)",
+      "accent": "oklch(0.29 0.03 62)",
+      "accent-foreground": "oklch(0.93 0.008 82)",
+      "destructive": "oklch(0.68 0.16 28)",
+      "border": "oklch(1 0 0 / 11%)",
+      "input": "oklch(1 0 0 / 15%)",
+      "ring": "oklch(0.70 0.10 72)",
+      "success": "oklch(0.75 0.12 155)",
+      "warning": "oklch(0.79 0.12 78)"
+    }
+  }
+}
