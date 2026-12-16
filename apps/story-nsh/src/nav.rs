@@ -47,25 +47,6 @@ pub fn push(route: Route) {
     });
 }
 
-/// Pop the top page (the root is never popped).
-pub fn pop() {
-    routes().update(|routes| {
-        if routes.0.len() > 1 {
-            routes.0.pop();
-        }
-    });
-}
-
-/// Leave everything but the library (a session ended).
-pub fn reset_home() {
-    routes().update(|routes| {
-        routes.0.truncate(1);
-    });
-}
-
-/// Keep exactly `depth + 1` routes (the user went back natively).
-pub fn pop_to_depth(depth: usize) {
-    routes().update(|routes| {
-        routes.0.truncate(depth + 1);
-    });
+pub fn truncate(count: usize) {
+    routes().update(|routes| routes.0.truncate(count.max(1)));
 }

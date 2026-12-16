@@ -751,6 +751,7 @@ mod tests {
             applied_patch: StatePatch::default(),
             generation_id: story_model::uuid::Uuid::new_v4(),
             narration_source_en: None,
+            media: None,
         }
     }
 

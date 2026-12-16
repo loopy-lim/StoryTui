@@ -170,3 +170,63 @@ fn real_webp_background_imports_and_decodes() {
         .expect("webp decodes with the host's decoder");
     assert!(decoded.width() > 0 && decoded.height() > 0);
 }
+
+#[test]
+fn additional_media_is_extracted_reported_and_indexed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let webp: &[u8] = include_bytes!("fixtures/bg_ruins.webp");
+    let card_json = r#"{
+        "spec": "chara_card_v3",
+        "data": {
+            "name": "세라핀",
+            "first_mes": "어서 오세요.",
+            "assets": [
+                {"type": "icon", "uri": "embeded://assets/icon/images/avatar.png", "name": "main", "ext": "png"},
+                {"type": "x-risu-asset", "uri": "embeded://assets/other/image/extra.webp", "name": "extra", "ext": "webp"},
+                {"type": "x-risu-asset", "uri": "embeded://assets/other/fonts/font_hand.woff2", "name": "font_hand", "ext": "woff2"},
+                {"type": "x-risu-asset", "uri": "https://example.com/remote.png", "name": "remote", "ext": "png"}
+            ]
+        }
+    }"#;
+    let zip_bytes = build_zip(&[
+        ("card.json", card_json.as_bytes()),
+        ("assets/icon/images/avatar.png", b"fakepng"),
+        ("assets/other/image/extra.webp", webp),
+        ("assets/other/fonts/font_hand.woff2", b"fakefont"),
+    ]);
+
+    let parsed = story_import::charx::parse_charx(&zip_bytes).expect("charx");
+    let media: &story_import::ExtractedMedia = &parsed.media[0];
+    assert_eq!(parsed.media.len(), 1, "font and remote URL are not media");
+    assert_eq!(media.mime, "image/webp");
+    assert_eq!(media.file_extension(), "webp");
+    assert_eq!(media.name, "extra");
+    assert_eq!(media.kind, "x-risu-asset");
+    assert_eq!(media.source, "embeded://assets/other/image/extra.webp");
+    assert_eq!(media.bytes, webp);
+
+    let card_path = temp.path().join("seraphine.charx");
+    std::fs::write(&card_path, &zip_bytes).expect("write charx");
+    let out_dir = temp.path().join("pack");
+    let output =
+        import_card(&card_path, Some(&out_dir), &ImportOptions::default()).expect("import");
+    assert!(output.report.loader_verified, "PackLoader self-check");
+    assert!(out_dir.join("images/characters/card.png").exists());
+    let report = std::fs::read_to_string(out_dir.join("import-report.md")).expect("report");
+    assert!(report.contains("1개를 미디어로 추출했습니다"), "{report}");
+    assert!(report.contains("이미지 1"), "{report}");
+    assert!(
+        report.contains("2개는 미지원")
+            && report.contains("서명을 확인할 수 없는 데이터 1")
+            && report.contains("외부 URI (내려받지 않음) 1"),
+        "{report}"
+    );
+    let store = story_assets::AssetStore::new(&out_dir).unwrap();
+    let catalog = store.load().unwrap();
+    assert_eq!(catalog.assets.len(), 1);
+    assert_eq!(catalog.assets[0].name, "extra");
+    assert_eq!(catalog.assets[0].alt(), "extra");
+    assert!(catalog.assets[0].metadata.description.is_empty());
+    assert_eq!(store.read(&catalog.assets[0].content_hash).unwrap(), webp);
+    assert!(!out_dir.join("images").join("extra.webp").exists());
+}

@@ -12,7 +12,8 @@
 use story_model::uuid::Uuid;
 use story_model::{
     AppViewModel, DirectorPlan, DirectorRequest, DomainErrorView, GeneratedTurnDraft,
-    LorebookEntry, ParsedAction, TranslationRequest, TurnRequest, WriterFinish, WriterRequest,
+    LorebookEntry, MediaCue, ParsedAction, TranslationRequest, TurnRequest, WriterFinish,
+    WriterRequest,
 };
 
 /// A user / host intent handed to the engine. The engine validates each
@@ -144,6 +145,8 @@ pub enum EngineCommand {
     /// [`EngineCommand::AcceptGeneration`] flow (narration only) so autosave
     /// persists the extended prose. Ignored while a generation is in flight
     /// or an error overlay is up, and when nothing is committed yet.
+    /// Recorded media cues survive: the continuation is appended after a
+    /// blank line, so every existing paragraph keeps its index.
     ContinueNarration,
     /// (Side-generation family) Ask the model for a one-sentence suggested
     /// PLAYER action (Korean). Commits nothing: the suggestion is stored on
@@ -180,7 +183,9 @@ pub enum EngineCommand {
     /// holds a single narration. On rotation the view narration is replaced,
     /// the current-turn rewind snapshot is upserted, and the autosave effect
     /// re-fires so the shown variant is persisted (same discipline as a
-    /// continue accept).
+    /// continue accept). Cues on the turn are invalidated to `Some([])` like
+    /// an edit: the variant pool stores prose only, so no cue can follow a
+    /// variant in or out.
     CycleTurnVariant {
         /// Step through the list: `1` forward, `-1` back; wraps at the ends.
         delta: i32,
@@ -192,6 +197,11 @@ pub enum EngineCommand {
     /// when `entry_id` is unknown, or when `narration` is empty after trim.
     /// On success the view is republished, the current-turn checkpoint is
     /// upserted, and autosave re-fires so the edit survives a restart.
+    /// Cues recorded on the edited entry described prose that no longer
+    /// exists, so they are invalidated to `Some([])` (a recorded no-match,
+    /// never `None` — the engine does not re-search; the host may issue a
+    /// fresh [`Self::SetTurnMedia`]). An entry with no recorded selection
+    /// stays `None`.
     EditHistoryNarration {
         /// [`story_model::HistoryEntry::id`] of the turn to edit.
         entry_id: Uuid,
@@ -207,6 +217,29 @@ pub enum EngineCommand {
     DeleteHistoryFrom {
         /// [`story_model::HistoryEntry::id`] of the first turn to drop.
         entry_id: Uuid,
+    },
+    /// Record the media cues of the LATEST committed turn, replacing whatever
+    /// it held: the host's automatic selection reporting its result (an
+    /// empty list records a deliberate no-match), or a player's manual hide /
+    /// replace. `entry_id` and `generation_id` must both match that entry, so
+    /// a selection computed for a turn that was since undone and regenerated
+    /// is dropped. Identity (no state change, no effects) while a generation
+    /// other than a choice-only refresh is in flight or an error overlay is up, on a stale target, when
+    /// nothing is committed yet, and when the entry already holds exactly
+    /// these cues. An invalid cue list (`story_model::timeline::validate_media`
+    /// against the entry's paragraph count) is an `Err`, not a silent drop —
+    /// it is a host bug, not a race. On an actual change the cues are stored
+    /// in paragraph order, `revision` bumps, the current-turn checkpoint is
+    /// upserted so undo and the save's undo ring agree with history, and the
+    /// view is republished followed by the autosave effect.
+    SetTurnMedia {
+        /// [`story_model::HistoryEntry::id`] of the latest committed turn.
+        entry_id: Uuid,
+        /// [`story_model::HistoryEntry::generation_id`] the selection ran for.
+        generation_id: Uuid,
+        /// The complete replacement cue list (empty = no match / all hidden
+        /// by removal).
+        media: Vec<MediaCue>,
     },
     /// The host is quitting. The engine returns the current state unchanged;
     /// terminal teardown is the host's responsibility.

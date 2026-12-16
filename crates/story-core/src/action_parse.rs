@@ -25,6 +25,38 @@ use std::collections::BTreeMap;
 
 use story_model::{ActionType, CharacterDef, CharacterId, LocationDef, LocationId, ParsedAction};
 
+/// Interactive input pins a speaker only with an explicit leading `@name`.
+pub fn player_input(text: &str, cast: &[story_model::CharacterStatusView]) -> ParsedAction {
+    let trimmed = text.trim();
+    let mention = trimmed.strip_prefix('@').and_then(|rest| {
+        let (member, tail) = cast
+            .iter()
+            .filter_map(|member| {
+                let mut chars = rest.chars();
+                let matches = !member.name.is_empty()
+                    && member.name.chars().all(|expected| {
+                        chars
+                            .next()
+                            .is_some_and(|actual| actual.to_lowercase().eq(expected.to_lowercase()))
+                    });
+                matches.then_some((member, chars.as_str()))
+            })
+            .max_by_key(|(member, _)| member.name.chars().count())?;
+        let tail = tail.trim_start();
+        let content = tail.strip_prefix(':').unwrap_or(tail).trim();
+        (!content.is_empty()).then_some((member.id.clone(), content))
+    });
+    ParsedAction {
+        action_type: ActionType::GeneralAction,
+        target: mention.as_ref().map(|(id, _)| id.clone()),
+        intent: None,
+        tone: None,
+        content: mention.map_or(trimmed, |(_, content)| content).to_owned(),
+        original_text: text.to_owned(),
+        confidence: Some(0.0),
+    }
+}
+
 /// Read-only pack context the parser matches against: the characters and
 /// locations the player could reasonably refer to by name this turn.
 #[derive(Clone, Debug)]

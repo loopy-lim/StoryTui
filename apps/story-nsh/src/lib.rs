@@ -11,7 +11,12 @@ mod ui;
 pub use dirs::set_root_override;
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{
+    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
+    element::desktop,
+    platform::Idiom,
+    prelude::*,
+};
 
 /// The app's UI set (`nsh.json` `"rust"`).
 #[native_module("src/native")]
@@ -26,6 +31,22 @@ pub fn App() -> impl IntoElement {
     dirs::pin_engine_data_dir();
     let app = store::Store::new();
     provide_context(app);
+
+    if os().is_desktop() && idiom() != Idiom::Terminal {
+        if matches!(
+            os(),
+            nsh_core::platform::Os::MacOs | nsh_core::platform::Os::Windows
+        ) {
+            let mut attrs = WindowAttributes::default();
+            let mut title_bar = TitleBarOptions::default();
+            title_bar.style = TitleBarStyle::Hidden;
+            title_bar.height = Some(px(52.0));
+            attrs.title_bar = Some(title_bar);
+            desktop::current_window().set(attrs);
+        }
+        on_key("mod+,", |_| nav::push(nav::Route::Settings));
+    }
+
     // An open keyboard eats Back: the first press closes it instead of
     // navigating out of the page the user is typing on. With a hardware
     // keyboard the reported inset is never a real keyboard (Android never

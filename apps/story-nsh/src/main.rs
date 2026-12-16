@@ -19,7 +19,7 @@ fn main() -> impl std::process::Termination {
             title: "StoryTUI".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "kr.ll3.storytui".to_owned(),
-            size: (420, 720),
+            size: (880, 760),
             ..Default::default()
         },
     )

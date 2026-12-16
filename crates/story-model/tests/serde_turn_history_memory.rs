@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use story_model::{
     ActionType, CharacterId, CharacterState, Choice, ChoiceRef, ConditionExpr, Emotion, GameState,
-    GeneratedTurn, GenerationWarning, HistoryEntry, LocationId, MemoryEntry, MemoryFact,
+    GeneratedTurn, GenerationWarning, HistoryEntry, LocationId, MediaCue, MemoryEntry, MemoryFact,
     MemoryKind, ParsedAction, RelationshipStage, RiskLevel, SAVE_SCHEMA_VERSION, StatePatch,
     TimeSlot, TokenUsage, TurnSummary,
 };
@@ -149,6 +149,22 @@ fn history_entry_round_trips_fully_populated() {
         applied_patch: sample_patch(),
         generation_id: uuid::Uuid::nil(),
         narration_source_en: None,
+        media: Some(vec![
+            MediaCue {
+                paragraph: 0,
+                asset_id: "cafe-rain".to_string(),
+                content_hash: "0".repeat(64),
+                alt: "빗물이 흐르는 카페 창문".to_string(),
+                hidden: false,
+            },
+            MediaCue {
+                paragraph: 2,
+                asset_id: "tea-cold".to_string(),
+                content_hash: "f".repeat(64),
+                alt: String::new(),
+                hidden: true,
+            },
+        ]),
     };
     round_trip_stable(&entry);
     let json = serde_json::to_string(&entry).unwrap();
@@ -157,6 +173,13 @@ fn history_entry_round_trips_fully_populated() {
     assert_eq!(back.scene_id, "sc-roof");
     // DateTime<Utc> is PartialEq; compare directly to avoid magic timestamps.
     assert_eq!(back.created_at, entry.created_at);
+    let media = back.media.as_deref().expect("cues survive the round trip");
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[1].asset_id, "tea-cold");
+    assert!(media[1].hidden);
+    assert_eq!(media[0].alt, "빗물이 흐르는 카페 창문");
+    assert!(json.contains(r#""media":[{"paragraph":0"#), "{json}");
+    assert!(json.contains(r#""hidden":true"#), "{json}");
 }
 
 #[test]
@@ -170,6 +193,7 @@ fn history_entry_narration_source_en_serde_compat_and_omission() {
             .with_timezone(&chrono::Utc),
         narration: "그녀는 도시 너머를 바라보았다.".to_string(),
         narration_source_en: None,
+        media: None,
         player_action: None,
         choices: vec![sample_choice("ch-a")],
         applied_patch: sample_patch(),
@@ -196,6 +220,54 @@ fn history_entry_narration_source_en_serde_compat_and_omission() {
         some_back.narration_source_en.as_deref(),
         Some("She looked out over the city.")
     );
+}
+
+#[test]
+fn history_entry_media_serde_compat_omission_and_recorded_no_match() {
+    let mut entry = HistoryEntry {
+        id: uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
+        turn: 1,
+        scene_id: "sc-roof".to_string(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-07-31T12:34:56Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        narration: "그녀는 도시 너머를 바라보았다.".to_string(),
+        narration_source_en: None,
+        media: None,
+        player_action: None,
+        choices: vec![sample_choice("ch-a")],
+        applied_patch: sample_patch(),
+        generation_id: uuid::Uuid::nil(),
+    };
+
+    // `None` is omitted, so a save written before media existed serializes to
+    // the very same bytes (and therefore the same payload checksum).
+    let unset_json = serde_json::to_string(&entry).expect("serialize without media");
+    assert!(
+        !unset_json.contains("\"media\""),
+        "media must be omitted when None: {unset_json}"
+    );
+    let legacy: HistoryEntry = serde_json::from_str(&unset_json).unwrap();
+    assert_eq!(legacy.media, None, "a save without the key loads as None");
+
+    // An empty list is a RECORDED no-match, not "unset": it is written and
+    // it loads back as `Some([])` rather than collapsing to `None`.
+    entry.media = Some(Vec::new());
+    let no_match_json = serde_json::to_string(&entry).expect("serialize no-match");
+    assert!(
+        no_match_json.contains(r#""media":[]"#),
+        "an empty list must be persisted: {no_match_json}"
+    );
+    let no_match: HistoryEntry = serde_json::from_str(&no_match_json).unwrap();
+    assert_eq!(no_match.media, Some(Vec::new()));
+    round_trip_stable(&entry);
+
+    // Stripping the key by hand is how an older build would write the same
+    // entry: it still loads, as unset.
+    let mut value = serde_json::to_value(&entry).unwrap();
+    value.as_object_mut().unwrap().remove("media");
+    let stripped: HistoryEntry = serde_json::from_str(&value.to_string()).unwrap();
+    assert_eq!(stripped.media, None);
 }
 
 #[test]

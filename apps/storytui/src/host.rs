@@ -87,9 +87,7 @@ pub enum HostMessage {
     },
 }
 
-/// Delay before the single automatic generation retry (AC-3): long enough to
-/// read the status line, short enough that the app never feels stopped.
-pub const AUTO_RETRY_DELAY: Duration = Duration::from_millis(1_500);
+pub use story_runtime::automation::{AUTO_RETRY_DELAY, TurnAutomation};
 /// Periodic provider reprobe interval while the server is unavailable (AC-4).
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// How often the idle loop wakes to check the reprobe schedule.
@@ -105,94 +103,6 @@ pub const EMPTY_SIDE_NOTICE: &str = "빈 결과 — 다시 시도";
 /// Translation pass failed and the engine committed the English original
 /// (graceful degradation): tell the player why the prose turned English.
 pub const TRANSLATION_DEGRADED_NOTICE: &str = "번역에 실패해 영어 원문으로 표시했어요";
-
-/// Per-turn automation budget (AC-3/5/6/8): every automatic model re-call —
-/// generation retry, truncation continue, side-command re-dispatch — happens
-/// at most once per turn. A second failure hands control back to the player's
-/// [R] overlay instead of looping against a weak model.
-#[derive(Default)]
-pub struct TurnAutomation {
-    /// The failed generation awaiting its one automatic retry, with the
-    /// instant it fires. `None` while nothing is scheduled.
-    retry_due: Option<(story_model::uuid::Uuid, Instant)>,
-    /// This turn's automatic retry is spent (armed, fired, or refused).
-    retry_spent: bool,
-    /// This turn's automatic truncation continue is spent.
-    auto_continue_spent: bool,
-    /// This turn's side-command re-dispatch is spent.
-    side_retry_spent: bool,
-    /// The most recent side command the host issued (AC-6 re-dispatch target).
-    last_side_command: Option<EngineCommand>,
-}
-
-impl TurnAutomation {
-    /// Arm the single automatic retry for this turn. Fails when the budget is
-    /// spent or a retry is already scheduled.
-    pub fn arm_retry(&mut self, generation_id: story_model::uuid::Uuid, now: Instant) -> bool {
-        if self.retry_spent || self.retry_due.is_some() {
-            return false;
-        }
-        self.retry_spent = true;
-        self.retry_due = Some((generation_id, now + AUTO_RETRY_DELAY));
-        true
-    }
-
-    /// Pop the armed retry once it is due.
-    pub fn take_due_retry(&mut self, now: Instant) -> bool {
-        match self.retry_due {
-            Some((_, due)) if now >= due => {
-                self.retry_due = None;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Drop an armed retry (the turn ended another way — a player cancel, a
-    /// settings-driven cancel).
-    pub fn cancel_retry(&mut self) {
-        self.retry_due = None;
-    }
-
-    /// Whether a retry is currently scheduled.
-    pub fn retry_armed(&self) -> bool {
-        self.retry_due.is_some()
-    }
-
-    /// Whether this turn's automatic retry budget is spent.
-    pub fn retry_spent(&self) -> bool {
-        self.retry_spent
-    }
-
-    /// Whether this turn's automatic truncation continue is spent.
-    pub fn auto_continue_spent(&self) -> bool {
-        self.auto_continue_spent
-    }
-
-    /// Whether this turn's side-command re-dispatch is spent.
-    pub fn side_retry_spent(&self) -> bool {
-        self.side_retry_spent
-    }
-
-    /// A fresh turn request (or a committed turn) refills the budget.
-    pub fn reset_turn(&mut self) {
-        self.retry_due = None;
-        self.retry_spent = false;
-        self.auto_continue_spent = false;
-        self.side_retry_spent = false;
-    }
-
-    /// Record the side command the host just issued — the AC-6 re-dispatch
-    /// target when its result comes back empty.
-    pub fn note_side_command(&mut self, command: EngineCommand) {
-        self.last_side_command = Some(command);
-    }
-
-    /// The most recent side command, if any.
-    pub fn last_side_command(&self) -> Option<&EngineCommand> {
-        self.last_side_command.as_ref()
-    }
-}
 
 /// AC-1 startup entry decision: resume immediately only when the setting is
 /// on AND an autosave exists. A fresh install (no autosave) always sees the
@@ -730,15 +640,7 @@ pub async fn run(config: RuntimeConfig) -> Result<(), String> {
 /// Manual [R] regenerates deliberately do NOT refill — the overlay retry is
 /// player sovereignty, and its failures stay manual.
 pub fn note_player_turn_command(command: &EngineCommand, automation: &mut TurnAutomation) {
-    match command {
-        EngineCommand::SubmitChoice { .. }
-        | EngineCommand::SubmitFreeAction { .. }
-        | EngineCommand::StartNewGame => automation.reset_turn(),
-        EngineCommand::CancelGeneration { .. } => {
-            automation.cancel_retry();
-        }
-        _ => {}
-    }
+    automation.observe(command);
 }
 
 /// Handle one provider/engine message from the polling channel. Shared by the
@@ -1140,65 +1042,29 @@ pub async fn post_accept_automation(
     automation: &mut TurnAutomation,
     allow_manual_guide: bool,
 ) -> Result<(), String> {
-    // AC-6: an empty side result applied nothing — re-issue the same side
-    // command once; if the re-run is empty too, guide only.
     if app.view.empty_side_result {
-        if !automation.side_retry_spent
-            && let Some(command) = automation.last_side_command().cloned()
-        {
-            automation.side_retry_spent = true;
-            app.set_story_notice(Some(EMPTY_SIDE_NOTICE));
-            dispatch(
-                command,
-                engine,
-                app,
-                pack,
-                provider,
-                config,
-                save_store,
-                tts,
-                scene_images,
-                tx,
-                cancellation,
-            )
-            .await?;
-            return Ok(());
-        }
         app.set_story_notice(Some(EMPTY_SIDE_NOTICE));
-        return Ok(());
+    } else if app.view.truncation == TruncationStatus::ManualOnly && allow_manual_guide {
+        app.set_story_notice(Some(MANUAL_CONTINUE_NOTICE));
     }
-    match app.view.truncation {
-        TruncationStatus::Auto
-            if !automation.auto_continue_spent
-                && engine.pending.is_none()
-                && engine.retry_pending.is_none() =>
-        {
-            // AC-5: one automatic continue per truncated turn. The engine
-            // demotes Auto → ManualOnly after a non-empty append; this flag
-            // additionally keeps an empty-accept from re-firing.
-            automation.auto_continue_spent = true;
-            automation.note_side_command(EngineCommand::ContinueNarration);
-            dispatch(
-                EngineCommand::ContinueNarration,
-                engine,
-                app,
-                pack,
-                provider,
-                config,
-                save_store,
-                tts,
-                scene_images,
-                tx,
-                cancellation,
-            )
-            .await?;
-        }
-        // AC-8: the repair budget was spent — never auto-continue; the
-        // shortest manual guide instead.
-        TruncationStatus::ManualOnly if allow_manual_guide => {
-            app.set_story_notice(Some(MANUAL_CONTINUE_NOTICE));
-        }
-        TruncationStatus::ManualOnly | TruncationStatus::Auto | TruncationStatus::None => {}
+    if engine.pending.is_none()
+        && engine.retry_pending.is_none()
+        && let Some(command) = automation.follow_up(app.view.empty_side_result, app.view.truncation)
+    {
+        dispatch(
+            command,
+            engine,
+            app,
+            pack,
+            provider,
+            config,
+            save_store,
+            tts,
+            scene_images,
+            tx,
+            cancellation,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1325,19 +1191,11 @@ fn swap_pack(
 /// opening; `greetings/N.md` follow (importer convention, contiguous).
 fn greeting_labels(pack: &StoryPack) -> Vec<String> {
     let mut labels = vec!["기본 오프닝".to_string()];
-    for index in 1..=64 {
-        let path = pack.pack_root.join("greetings").join(format!("{index}.md"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            break;
-        };
-        let first = text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("대체 오프닝");
-        let label: String = first.chars().take(40).collect();
-        labels.push(label);
-    }
+    labels.extend(
+        story_runtime::greetings::alternatives(pack)
+            .iter()
+            .map(|text| story_runtime::greetings::label(text)),
+    );
     labels
 }
 
@@ -1347,8 +1205,9 @@ fn read_greeting(pack: &StoryPack, index: usize) -> Option<String> {
     if index == 0 {
         return None;
     }
-    let path = pack.pack_root.join("greetings").join(format!("{index}.md"));
-    std::fs::read_to_string(path).ok()
+    story_runtime::greetings::alternatives(pack)
+        .into_iter()
+        .nth(index - 1)
 }
 
 /// Both resolved-image caches the host owns — location art and expression
@@ -2086,7 +1945,7 @@ fn capture_prompt_preview(app: &mut App, messages: &[story_model::ChatMessage]) 
 /// and the Director/Writer path (`write_stream`) so both forward chunks
 /// identically.
 async fn pump_writer_events<T, F>(
-    mut events_rx: tokio::sync::mpsc::Receiver<story_model::WriterEvent>,
+    events_rx: tokio::sync::mpsc::Receiver<story_model::WriterEvent>,
     write: F,
     tx: &UnboundedSender<HostMessage>,
     generation_id: story_model::uuid::Uuid,
@@ -2094,42 +1953,13 @@ async fn pump_writer_events<T, F>(
 where
     F: std::future::Future<Output = Result<T, ProviderError>>,
 {
-    tokio::pin!(write);
-    // Once the provider drops its sink the channel is closed for good; keep
-    // polling `write` only. An unguarded `recv()` returning `None` on every
-    // loop would starve the write future (biased select) forever.
-    let mut events_open = true;
-    let result = loop {
-        tokio::select! {
-            biased;
-            event = events_rx.recv(), if events_open => match event {
-                Some(story_model::WriterEvent::Chunk { text }) => {
-                    let _ = tx.send(HostMessage::WriterChunk { generation_id, text });
-                }
-                Some(story_model::WriterEvent::Error { detail }) => {
-                    tracing::warn!(%generation_id, %detail, "writer stream soft error");
-                }
-                Some(story_model::WriterEvent::Done { .. }) => {}
-                None => events_open = false,
-            },
-            result = &mut write => break result,
-        }
-    };
-    while let Ok(event) = events_rx.try_recv() {
-        match event {
-            story_model::WriterEvent::Chunk { text } => {
-                let _ = tx.send(HostMessage::WriterChunk {
-                    generation_id,
-                    text,
-                });
-            }
-            story_model::WriterEvent::Error { detail } => {
-                tracing::warn!(%generation_id, %detail, "writer stream soft error");
-            }
-            story_model::WriterEvent::Done { .. } => {}
-        }
-    }
-    result
+    story_runtime::pump_writer_events(events_rx, write, |text| {
+        let _ = tx.send(HostMessage::WriterChunk {
+            generation_id,
+            text,
+        });
+    })
+    .await
 }
 
 fn surface_recoverable_host_error(app: &mut App, context: &str, error: String) {
@@ -2282,6 +2112,11 @@ pub async fn dispatch(
                 slot_id,
                 description,
             } => {
+                let slot_id = if slot_id == story_core::engine::AUTOSAVE_SLOT {
+                    story_runtime::saves::autosave_slot(&engine.game.story_id)
+                } else {
+                    slot_id
+                };
                 if let Err(error) =
                     saves::save_engine_snapshot(save_store, engine, slot_id, description)
                 {

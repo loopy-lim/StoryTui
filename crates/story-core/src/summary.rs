@@ -122,6 +122,7 @@ mod tests {
             applied_patch: StatePatch::default(),
             generation_id: Uuid::nil(),
             narration_source_en: None,
+            media: None,
         }
     }
 

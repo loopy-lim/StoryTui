@@ -20,18 +20,43 @@ pub const TEMPERATURE_PRESETS: [(&str, f32, &str); 3] = [
     ("1.1", 1.1, "다채로운 문체"),
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pipeline {
+    #[default]
+    Single,
+    DirectorWriter,
+    Translate,
+}
+
+impl Pipeline {
+    pub fn configure(self, engine: &mut story_core::engine::EngineState) {
+        use story_core::engine::NarrationLanguage;
+        engine.use_director_writer = self == Self::DirectorWriter;
+        engine.narration_language = if self == Self::Translate {
+            NarrationLanguage::EnTranslate
+        } else {
+            NarrationLanguage::Ko
+        };
+    }
+}
+
 /// Provider selection plus the sampling preset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// `"builtin"` (offline built-in engine) or `"server"` (OpenAI-compatible).
     #[serde(default = "default_mode")]
     pub mode: String,
+    #[serde(default)]
+    pub pipeline: Pipeline,
     /// Base URL of the OpenAI-compatible server (server mode only).
     #[serde(default)]
     pub base_url: String,
     /// Model id (server mode only).
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub models: story_runtime::StageModels,
     /// Sampling temperature (see [`TEMPERATURE_PRESETS`]).
     #[serde(default = "default_temperature")]
     pub temperature: f32,
@@ -39,6 +64,35 @@ pub struct Settings {
     /// so the app must not pad for (or dismiss) a software keyboard.
     #[serde(default)]
     pub hardware_keyboard: bool,
+    #[serde(default)]
+    pub reading: ReadingMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingMode {
+    #[default]
+    Reader,
+    Chat,
+    VisualNovel,
+}
+
+impl Settings {
+    pub fn active_models(&self) -> story_runtime::StageModels {
+        if self.mode == "server" {
+            self.models.clone()
+        } else {
+            Default::default()
+        }
+    }
+
+    pub fn active_pipeline(&self) -> Pipeline {
+        if self.mode != "server" && self.pipeline == Pipeline::Translate {
+            Pipeline::Single
+        } else {
+            self.pipeline
+        }
+    }
 }
 
 fn default_mode() -> String {
@@ -53,10 +107,13 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             mode: default_mode(),
+            pipeline: Pipeline::Single,
             base_url: default_base_url(),
             model: String::new(),
+            models: story_runtime::StageModels::default(),
             temperature: default_temperature(),
             hardware_keyboard: false,
+            reading: ReadingMode::Reader,
         }
     }
 }
@@ -100,7 +157,8 @@ pub fn save(settings: &Settings) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("설정을 직렬화하지 못했습니다: {e}"))?;
-    std::fs::write(path, text).map_err(|e| format!("설정을 저장하지 못했습니다: {e}"))
+    story_persistence::atomic_write::atomic_write_json(&path, text.as_bytes(), 0)
+        .map_err(|e| format!("설정을 저장하지 못했습니다: {e}"))
 }
 
 /// Resolve settings into a ready [`ProviderConfig`].
@@ -118,6 +176,8 @@ pub fn provider_config(settings: &Settings) -> ProviderConfig {
                 settings.base_url.trim().to_string()
             },
             model: settings.model.trim().to_string(),
+            translation_model: Some(settings.models.translator.trim().to_owned())
+                .filter(|name| !name.is_empty()),
             temperature: settings.temperature,
             ..ProviderConfig::default()
         }

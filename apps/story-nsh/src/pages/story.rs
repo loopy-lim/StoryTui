@@ -1,46 +1,64 @@
 //! The story page: the reading scroll, the choices, the composer, and the
-//! session menu (save/load, undo, leave).
+//! session menu (save/load, undo, writing tools, journal, gallery).
 
-use nsh_base::{button, input, menu, menu_item, menu_separator, nav_page, text_view, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_base::{button, nav_page, text_view, theme};
+use nsh_core::prelude::*;
+use story_core::engine_cmd::EngineCommand;
 use story_model::ChoiceView;
 
+mod editor;
+mod gallery;
+mod journal;
+mod playback;
+
 use crate::store::Store;
+use crate::ui::motion::{CARD_PRESS_SCALE, FAST, content_enter};
 use crate::ui::{
-    ghost_button, notice_banner, page_header, primary_button, risk_badge, section_title,
-    spinner_row,
+    card, composer_input, danger_ghost_button, ghost_button, menu_danger_row, menu_divider,
+    menu_row, menu_section_label, modal_page, notice_banner, overflow_menu,
+    page_header_with_action, primary_button, risk_badge, secondary_button, section_title,
+    spinner_row, uses_custom_header,
 };
 
 /// The story session page.
-pub(crate) fn story_page() -> Screen {
+pub(crate) fn story_page() -> NavPage {
     let store = Store::from_context();
-    let draft = signal(String::new());
+    let draft = store.draft;
+    let editing = store.editing;
+    let browsing = signal(false);
+    let journal = signal(false);
     let dialog = signal(None::<SaveLoadMode>);
 
     let send = move || {
         let text = draft.get_untracked();
-        if !text.trim().is_empty() {
+        if !store.writing_blocked() && !text.trim().is_empty() {
             dismiss_keyboard();
             store.submit_free_text(&text);
             draft.set(String::new());
         }
     };
 
+    let story_title = move || {
+        store
+            .view()
+            .map(|v| v.story_title)
+            .unwrap_or_else(|| "이야기".to_string())
+    };
+
     nav_page()
-        .title(move || {
-            store
-                .view()
-                .map(|v| v.story_title)
-                .unwrap_or_else(|| "이야기".to_string())
+        .title(story_title)
+        .header(page_header_with_action(
+            story_title,
+            Some(session_menu(store, dialog, browsing, journal)),
+        ))
+        .when(!uses_custom_header(), |page| {
+            page.header_right(session_menu(store, dialog, browsing, journal))
         })
-        .header(page_header("이야기"))
-        .header_right(session_menu(store, dialog))
         .child(dynamic(move || {
-            // A hardware keyboard never raises Android's IME, but this
-            // tablet's IME still reports its inset on focus: `pb_keyboard`
-            // would then push the composer below the screen for good. With a
-            // hardware keyboard the inset is never a real keyboard, so the
-            // reading column keeps its plain bottom padding instead.
+            // A hardware keyboard never raises Android's IME, but some tablets
+            // still report its inset on focus: `pb_keyboard` would push the
+            // composer below the screen. With a hardware keyboard the reading
+            // column keeps its plain bottom padding instead.
             let hardware_keyboard = store.settings().hardware_keyboard;
             let column = view().flex_1();
             let column = if hardware_keyboard {
@@ -69,21 +87,71 @@ pub(crate) fn story_page() -> Screen {
                                 .child(status_row(store))
                                 .child(history_blocks(store))
                                 .child(when(
+                                    move || {
+                                        !store.writing_blocked()
+                                            && store.view().is_some_and(|v| {
+                                                v.truncation
+                                                    == story_model::TruncationStatus::ManualOnly
+                                            })
+                                    },
+                                    move || {
+                                        view().self_start().child(secondary_button(
+                                            "본문이 끊겼다면 이어쓰기",
+                                            move || {
+                                                store.dispatch(EngineCommand::ContinueNarration)
+                                            },
+                                        ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        !store.writing_blocked()
+                                            && store
+                                                .view()
+                                                .is_some_and(|v| v.variant_label.is_some())
+                                    },
+                                    move || variant_controls(store),
+                                ))
+                                .child(when(
+                                    move || !store.preview().is_empty(),
+                                    move || {
+                                        text(move || store.preview())
+                                            .font_family("serif")
+                                            .text_base()
+                                            .line_height(px(27.0))
+                                            .text_color(move || theme().foreground)
+                                    },
+                                ))
+                                .child(when(
                                     move || store.busy(),
                                     move || {
-                                        view()
+                                        card()
+                                            .flex_row()
+                                            .flex_wrap()
                                             .items_center()
+                                            .justify_between()
                                             .gap_3()
-                                            .py_2()
+                                            .py_2p5()
                                             .child(spinner_row(move || {
                                                 store
                                                     .view()
                                                     .and_then(|v| v.loading.map(|l| l.message_ko))
                                                     .unwrap_or_else(|| "생성 중...".to_string())
                                             }))
-                                            .child(ghost_button("그만두기", move || {
-                                                store.cancel_generation()
-                                            }))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(ghost_button(
+                                                        "다시 생성",
+                                                        move || store.regenerate(),
+                                                    ))
+                                                    .child(danger_ghost_button(
+                                                        "그만두기",
+                                                        move || store.cancel_generation(),
+                                                    )),
+                                            )
                                     },
                                 ))
                                 .child(when(
@@ -94,18 +162,75 @@ pub(crate) fn story_page() -> Screen {
                                         })
                                     },
                                 ))
+                                .child(when(
+                                    move || store.retryable(),
+                                    move || {
+                                        view()
+                                            .self_start()
+                                            .child(secondary_button("다시 시도", move || {
+                                                store.regenerate()
+                                            }))
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        !store.busy()
+                                            && !store.retryable()
+                                            && store.history_len() == 1
+                                    },
+                                    move || {
+                                        card()
+                                            .gap_3()
+                                            .child(
+                                                text(
+                                                    "이전 기록을 복구하거나 새로 시작할 수 있어요.",
+                                                )
+                                                .text_sm()
+                                                .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .child(secondary_button(
+                                                        "최근 자동 저장 백업 열기",
+                                                        move || store.recover_autosave(),
+                                                    ))
+                                                    .child(secondary_button(
+                                                        "다른 저장 불러오기",
+                                                        move || {
+                                                            dialog.set(Some(SaveLoadMode::Load))
+                                                        },
+                                                    ))
+                                                    .child(danger_ghost_button(
+                                                        "처음부터 다시 시작",
+                                                        move || confirm_restart(store),
+                                                    )),
+                                            )
+                                    },
+                                ))
                                 .child(choices_section(store)),
                         ),
                 )
                 .child(composer(store, draft, send))
         }))
         .child(when(
+            move || journal.get(),
+            move || journal::dialog(store, journal),
+        ))
+        .child(when(
+            move || browsing.get(),
+            move || gallery::dialog(store, browsing),
+        ))
+        .child(when(move || editing.get(), move || editor::dialog(store)))
+        .child(when(
             move || dialog.get().is_some(),
             move || save_load_dialog(store, dialog),
         ))
 }
 
-/// The folio line: turn and place as a running head, stats beneath it.
+/// The folio line: turn and place as a running head, hairline across, tabular stats aligned right.
 fn status_row(store: Store) -> impl IntoElement {
     let place = move || {
         let Some(view) = store.view() else {
@@ -118,24 +243,32 @@ fn status_row(store: Store) -> impl IntoElement {
         }
     };
     view()
+        .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap_2()
-        .py_2()
+        .gap_3()
+        .py_1()
         .child(
             text(place)
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(1.5))
+                .letter_spacing(px(1.2))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(view().flex_1().h(px(1.0)).bg(move || theme().border))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(16.0))
+                .h(px(1.0))
+                .bg(move || theme().border),
+        )
         .child(when(
             move || store.view().is_some(),
             move || stat_folios(store),
         ))
 }
 
-/// The stat folios: label above value, laid out like a book's front matter.
+/// The stat folios: label + tabular figure, laid out like a book's running head.
 fn stat_folios(store: Store) -> impl IntoElement {
     let stats = move || {
         let Some(view) = store.view() else {
@@ -143,20 +276,20 @@ fn stat_folios(store: Store) -> impl IntoElement {
         };
         let mut stats = Vec::new();
         if let Some(affection) = view.status.affection {
-            stats.push(("호감", affection));
+            stats.push(("호감", affection, view.status.affection_delta));
         }
         if let Some(trust) = view.status.trust {
-            stats.push(("신뢰", trust));
+            stats.push(("신뢰", trust, view.status.trust_delta));
         }
         if let Some(tension) = view.status.tension {
-            stats.push(("긴장", tension));
+            stats.push(("긴장", tension, view.status.tension_delta));
         }
         stats
     };
     view().flex_row().items_center().gap_3().child(each(
         stats,
-        |(label, _): &(&'static str, i16)| (*label).to_string(),
-        move |entry: ReadSignal<(&'static str, i16)>, _index| {
+        |(label, _, _): &(&'static str, i16, Option<i16>)| (*label).to_string(),
+        move |entry: ReadSignal<(&'static str, i16, Option<i16>)>, _index| {
             let label = entry.get_untracked().0;
             view()
                 .flex_row()
@@ -168,11 +301,17 @@ fn stat_folios(store: Store) -> impl IntoElement {
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(
-                    text(move || entry.get().1.to_string())
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .tabular_nums()
-                        .text_color(move || theme().foreground),
+                    text(move || {
+                        let (_, value, delta) = entry.get();
+                        match delta {
+                            Some(d) if d != 0 => format!("{value} ({d:+})"),
+                            _ => value.to_string(),
+                        }
+                    })
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tabular_nums()
+                    .text_color(move || theme().foreground),
                 )
         },
     ))
@@ -180,19 +319,56 @@ fn stat_folios(store: Store) -> impl IntoElement {
 
 /// The narration blocks: the opening, then each committed turn.
 fn history_blocks(store: Store) -> impl IntoElement {
-    each(
-        move || store.history(),
-        |block: &crate::store::HistoryBlock| block.id.clone(),
+    use crate::settings::ReadingMode;
+    let mode = store.settings().reading;
+    let backlog = signal(false);
+    let mut column = view().gap_4();
+    if mode == ReadingMode::VisualNovel {
+        column = column
+            .child(dynamic(move || {
+                let catalog = store.catalog();
+                let mut stage = view().gap_2();
+                if let Some(bg) = catalog
+                    .assets
+                    .iter()
+                    .find(|a| a.kind == story_assets::AssetKind::Background)
+                {
+                    stage = stage.child(gallery::illustration(
+                        store,
+                        bg.content_hash.clone(),
+                        bg.alt().into(),
+                    ));
+                }
+                stage
+            }))
+            .child(view().self_start().child(secondary_button(
+                "이전 장면 보기 / 접기",
+                move || backlog.update(|show| *show = !*show),
+            )));
+    }
+    column.child(each(
+        move || {
+            let mut entries = store.history();
+            if mode == ReadingMode::VisualNovel && !backlog.get() {
+                return entries.pop().into_iter().collect();
+            }
+            entries
+        },
+        |block: &crate::store::HistoryBlock| {
+            block
+                .id
+                .map_or_else(|| "opening".into(), |id| id.to_string())
+        },
         move |block, index| {
             let latest = computed(move || {
-                let count = store.history().len();
-                index.get() + 1 == count
+                let count = store.history_len();
+                (mode == ReadingMode::VisualNovel && !backlog.get()) || index.get() + 1 == count
             });
-            let rise = motion().entering(MotionPreset::FadeInUp.spec());
+            let rise = content_enter();
             let block_now = block.get_untracked();
             let player_text = block_now.player_text.clone();
             view()
-                .gap_2()
+                .gap_2p5()
                 .bind_motion(&rise)
                 .style_when(
                     move || !latest.get() && index.get() > 0,
@@ -202,12 +378,24 @@ fn history_blocks(store: Store) -> impl IntoElement {
                     view()
                         .flex_row()
                         .items_stretch()
+                        .style_when(
+                            move || mode == ReadingMode::Chat,
+                            |s| {
+                                s.self_end()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .bg(move || theme().accent)
+                            },
+                        )
                         .gap_3()
                         .child(
                             view()
                                 .w(px(3.0))
                                 .rounded_full()
-                                .bg(move || theme().primary.opacity(0.5)),
+                                .bg(move || theme().primary.opacity(0.55)),
                         )
                         .child(
                             text(format!("➤ {quoted}"))
@@ -216,30 +404,79 @@ fn history_blocks(store: Store) -> impl IntoElement {
                                 .text_color(move || theme().muted_foreground),
                         )
                 }))
-                .child(
-                    text_view()
-                        .markdown(move || Some(SharedString::from(block.get().narration)))
-                        .selectable(true)
-                        .gap_3()
-                        .font_family("serif")
-                        .text_size(px(16.0))
-                        .line_height(px(27.0))
-                        .text_color(move || theme().foreground),
-                )
+                .child(dynamic(move || {
+                    let entry = block.get();
+                    let prose = |value: &str| {
+                        text_view()
+                            .style_when(
+                                move || mode != ReadingMode::Reader,
+                                |s| {
+                                    s.rounded_xl()
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .p_4()
+                                        .bg(move || theme().card)
+                                },
+                            )
+                            .markdown(Some(SharedString::from(value.to_owned())))
+                            .selectable(true)
+                            .gap_3()
+                            .font_family("serif")
+                            .text_size(px(16.0))
+                            .line_height(px(27.0))
+                            .text_color(move || theme().foreground)
+                    };
+                    let mut body = view().gap_3();
+                    if entry.media.is_empty() {
+                        return body.child(prose(&entry.narration));
+                    }
+                    for (index, paragraph) in story_model::timeline::paragraphs(&entry.narration)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        body = body.child(prose(paragraph));
+                        if let Some(cue) =
+                            entry.media.iter().find(|c| c.paragraph as usize == index)
+                        {
+                            if !cue.hidden {
+                                body = body.child(gallery::illustration(
+                                    store,
+                                    cue.content_hash.clone(),
+                                    cue.alt.clone(),
+                                ));
+                            }
+                            if latest.get() && !store.writing_blocked() {
+                                let id = entry.id;
+                                body = body.child(view().self_start().child(ghost_button(
+                                    if cue.hidden {
+                                        "삽화 다시 보기"
+                                    } else {
+                                        "삽화 숨기기"
+                                    },
+                                    move || store.toggle_media(id, index as u32),
+                                )));
+                            }
+                        }
+                    }
+                    body
+                }))
         },
-    )
+    ))
 }
 
-/// The choices offered this turn: a numbered list, risk at the edge.
+/// The choices offered this turn: a numbered list, risk badge at the edge.
 fn choices_section(store: Store) -> impl IntoElement {
     view().gap_3().child(when(
-        move || !store.busy() && store.view().is_some_and(|v| !v.choices.is_empty()),
         move || {
-            view().gap_2().child(section_title("선택지")).child(each(
+            !store.busy()
+                && !store.retryable()
+                && store.view().is_some_and(|v| !v.choices.is_empty())
+        },
+        move || {
+            view().gap_2p5().child(section_title("선택지")).child(each(
                 move || store.view().map(|v| v.choices).unwrap_or_default(),
                 |choice: &ChoiceView| choice.id.clone(),
                 move |choice, index| {
-                    let store = store;
                     let choice_now = choice.get_untracked();
                     let id = choice_now.id;
                     let preview = choice_now.preview.clone();
@@ -250,7 +487,8 @@ fn choices_section(store: Store) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_3()
-                        .rounded_lg()
+                        .min_h(px(52.0))
+                        .rounded_xl()
                         .border_1()
                         .border_color(move || theme().border)
                         .bg(move || theme().card)
@@ -258,23 +496,32 @@ fn choices_section(store: Store) -> impl IntoElement {
                         .py_3()
                         .hover(|s| {
                             s.border_color(move || theme().ring)
-                                .bg(move || theme().accent.opacity(0.5))
+                                .bg(move || theme().accent.opacity(0.45))
                         })
-                        .active(|s| s.opacity(0.8).scale(0.98))
+                        .active(|s| {
+                            let s = s.opacity(0.84);
+                            if reduce_motion() {
+                                s
+                            } else {
+                                s.scale(CARD_PRESS_SCALE)
+                            }
+                        })
                         .transition_transform()
-                        .duration(150.0)
+                        .duration(FAST)
                         .focus_visible(|s| {
                             s.outline(px(2.0))
                                 .outline_offset(px(2.0))
                                 .outline_color(move || theme().ring)
                         })
                         .child(
-                            text(number.to_string())
-                                .font_family("serif")
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .min_w(px(18.0))
-                                .text_color(move || theme().primary),
+                            view().w(px(24.0)).items_center().justify_center().child(
+                                text(number.to_string())
+                                    .font_family("serif")
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .tabular_nums()
+                                    .text_color(move || theme().primary),
+                            ),
                         )
                         .child(
                             view()
@@ -285,6 +532,7 @@ fn choices_section(store: Store) -> impl IntoElement {
                                 .child(
                                     text(move || choice.get().label)
                                         .text_base()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || theme().foreground),
                                 )
                                 .child(preview.map(|hint| {
@@ -300,116 +548,159 @@ fn choices_section(store: Store) -> impl IntoElement {
     ))
 }
 
-/// The composer: a pill field and the brass send.
+/// The composer: centered to match the 620pt reading spine, pill field + brass send.
 fn composer(
     store: Store,
     draft: Signal<String>,
     send: impl Fn() + 'static + Copy,
 ) -> impl IntoElement {
     view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .px_4()
-        .py_2()
-        // `pb_safe_area` alone collapses to the gesture inset (≈0 on a
-        // keyboard-cover tablet), which pins the pill to the screen edge;
-        // keep a minimum of breathing room under it.
-        .pb_safe_area_plus(px(8.0))
         .border_t_1()
         .border_t_color(move || theme().border)
         .bg(move || theme().background)
-        .child(
-            input()
-                .value(move || draft.get())
-                .on_change(move |text: &str| draft.set(text.to_owned()))
-                .on_submit(move |_: &str| send())
-                .placeholder("무엇을 하나요? 자유롭게 써 보세요")
-                .placeholder_color(move || color(theme().muted_foreground))
-                .caret_color(move || color(theme().primary))
-                .flex_1()
-                .min_h(px(44.0))
-                .px_5()
-                .text_base()
-                .rounded_full()
-                .border_1()
-                .border_color(move || theme().input)
-                .bg(move || theme().card)
-                .focus(|s| s.border_color(move || theme().ring))
-                .text_color(move || theme().foreground),
-        )
-        .child(primary_button(
-            "보내기",
-            move || store.busy() || draft.with(|d| d.trim().is_empty()),
-            send,
-        ))
-}
-
-/// The session menu (⋯): undo, choice refresh, save/load, leave.
-fn session_menu(store: Store, dialog: Signal<Option<SaveLoadMode>>) -> impl IntoElement {
-    let can_undo = move || store.view().and_then(|v| v.undo_checkpoint_id).is_some();
-    menu()
-        .offset(px(4.0))
-        .popup_style(|s| {
-            s.min_w(px(192.0))
-                .p_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().popover)
-                .shadow_lg()
-        })
-        .trigger(
-            button()
-                .accessibility_label("이야기 메뉴")
-                .min_h(px(44.0))
-                .px_3()
-                .rounded(move || theme().radius)
-                .hover(|s| s.bg(move || theme().accent))
-                .active(|s| s.opacity(0.7))
-                .child(text("⋯").text_color(move || theme().foreground)),
-        )
-        .child(menu_row("되돌리기", move || store.undo()).disabled(move || !can_undo()))
-        .child(menu_row("선택지 다시 뽑기", move || {
-            store.regenerate_choices()
-        }))
-        .child(
-            menu_separator()
-                .h(px(1.0))
-                .my_1()
-                .bg(move || theme().border),
-        )
-        .child(menu_row("저장…", move || {
-            dialog.set(Some(SaveLoadMode::Save))
-        }))
-        .child(menu_row("불러오기…", move || {
-            dialog.set(Some(SaveLoadMode::Load))
-        }))
-        .child(
-            menu_separator()
-                .h(px(1.0))
-                .my_1()
-                .bg(move || theme().border),
-        )
-        .child(menu_row("홈으로", move || confirm_leave(store)))
-}
-
-/// One row of the session menu.
-fn menu_row(label: &'static str, on_select: impl Fn() + 'static) -> nsh_base::MenuItemElement {
-    menu_item()
-        .on_select(on_select)
-        .px_3()
+        .px_4()
         .py_2()
-        .rounded(move || theme().radius)
-        .hover(|s| s.bg(move || theme().accent))
-        .child(text(label).text_sm().text_color(move || theme().foreground))
+        // Keep a minimum of breathing room under the pill even when the safe
+        // area collapses to zero on a keyboard-cover tablet.
+        .pb_safe_area_plus(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .max_w(px(620.0))
+                .w_full()
+                .self_center()
+                .child(composer_input(
+                    "무엇을 하나요? 자유롭게 써 보세요",
+                    move || draft.get(),
+                    move |text: &str| draft.set(text.to_owned()),
+                    move |_: &str| send(),
+                ))
+                .child(primary_button(
+                    "보내기",
+                    move || store.writing_blocked() || draft.with(|d| d.trim().is_empty()),
+                    send,
+                )),
+        )
+}
+
+fn variant_controls(store: Store) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(ghost_button("이전 버전", move || {
+            store.dispatch(EngineCommand::CycleTurnVariant { delta: -1 })
+        }))
+        .child(
+            text(move || {
+                store
+                    .view()
+                    .and_then(|v| v.variant_label)
+                    .unwrap_or_default()
+            })
+            .text_xs()
+            .tabular_nums()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(ghost_button("다음 버전", move || {
+            store.dispatch(EngineCommand::CycleTurnVariant { delta: 1 })
+        }))
+}
+
+fn session_menu(
+    store: Store,
+    dialog: Signal<Option<SaveLoadMode>>,
+    browsing: Signal<bool>,
+    journal: Signal<bool>,
+) -> impl IntoElement {
+    let can_undo = move || store.view().and_then(|v| v.undo_checkpoint_id).is_some();
+    overflow_menu("이야기 메뉴")
+        .child(menu_section_label("진행"))
+        .child(
+            menu_row("되돌리기", move || store.undo())
+                .disabled(move || store.writing_blocked() || !can_undo()),
+        )
+        .child(
+            menu_row("선택지 다시 뽑기", move || {
+                store.regenerate_choices()
+            })
+            .disabled(move || store.writing_blocked()),
+        )
+        .child(menu_divider())
+        .child(menu_section_label("집필 도구"))
+        .child(
+            menu_row("이어쓰기", move || {
+                store.dispatch(EngineCommand::ContinueNarration)
+            })
+            .disabled(move || store.writing_blocked()),
+        )
+        .child(
+            menu_row("인물끼리 대화", move || {
+                store.dispatch(EngineCommand::GroupScene)
+            })
+            .disabled(move || store.writing_blocked()),
+        )
+        .child(
+            menu_row("행동 제안", move || {
+                store.dispatch(EngineCommand::SuggestAction)
+            })
+            .disabled(move || store.busy() || store.retryable()),
+        )
+        .child(
+            menu_row("본문 편집…", move || store.set_editor(true))
+                .disabled(move || store.writing_blocked()),
+        )
+        .child(menu_divider())
+        .child(menu_section_label("기록 · 미디어"))
+        .child(menu_row("인물·기억·로어북…", move || {
+            journal.set(true)
+        }))
+        .child(menu_row("에셋 갤러리…", move || browsing.set(true)))
+        .child(menu_divider())
+        .child(menu_section_label("저장"))
+        .child(
+            menu_row("저장…", move || dialog.set(Some(SaveLoadMode::Save)))
+                .disabled(move || store.writing_blocked()),
+        )
+        .child(
+            menu_row("불러오기…", move || {
+                dialog.set(Some(SaveLoadMode::Load))
+            })
+            .disabled(move || store.busy() || store.retryable()),
+        )
+        .child(menu_divider())
+        .child(
+            menu_danger_row("처음부터 다시…", move || confirm_restart(store))
+                .disabled(move || store.busy()),
+        )
+        .child(menu_danger_row("홈으로", move || confirm_leave(store)))
+}
+
+fn confirm_restart(store: Store) {
+    let answer = nsh_base::alert_dialog()
+        .title("처음부터 다시 시작할까요?")
+        .description("첫 턴이 확정되면 이 이야기의 자동 저장을 덮어씁니다. 수동 저장은 유지돼요.")
+        .cancel("cancel", "취소")
+        .destructive("restart", "다시 시작")
+        .show();
+    spawn(async move {
+        if answer
+            .await
+            .is_ok_and(|reply| reply.action.as_deref() == Some("restart"))
+        {
+            store.restart();
+        }
+    });
 }
 
 /// Ask before leaving a running session.
 fn confirm_leave(store: Store) {
     let answer = nsh_base::alert_dialog()
         .title("이야기를 나갈까요?")
-        .description("진행 상태는 자동 저장되어 있어요.")
+        .description("생성 중인 내용은 취소됩니다. 확정된 턴까지만 자동 저장 대상이에요.")
         .cancel("cancel", "취소")
         .destructive("leave", "나가기")
         .show();
@@ -430,82 +721,151 @@ enum SaveLoadMode {
     Load,
 }
 
-/// The save/load dialog: three manual slots for this pack.
+/// The save/load dialog: clean slot cards inside the shared modal shell.
 fn save_load_dialog(store: Store, dialog: Signal<Option<SaveLoadMode>>) -> impl IntoElement {
     let mode = dialog.get_untracked();
-    let slots = ["slot-1", "slot-2", "slot-3"];
-    nsh_base::dialog()
-        .on_cancel(move || dialog.set(None))
-        .flex_1()
-        .bg(move || theme().background)
-        .child(
-            view()
-                .flex_1()
-                .p_safe_area()
-                .p_4()
-                .gap_3()
-                .child(
-                    text(match mode {
-                        Some(SaveLoadMode::Save) => "저장",
-                        _ => "불러오기",
-                    })
-                    .text_lg()
-                    .font_family("serif")
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
-                )
-                .child(each(
-                    move || slots.to_vec(),
-                    |slot: &&'static str| (*slot).to_string(),
-                    move |slot, _index| {
-                        let meta = store.slot_meta(slot.get_untracked());
-                        let occupied = meta.is_some();
-                        let row_label = match (&mode, &meta) {
-                            (Some(SaveLoadMode::Save), None) => "빈 칸 — 여기에 저장".to_string(),
-                            (_, Some(m)) => format!(
-                                "{}\n{}",
-                                m.description.as_deref().unwrap_or(&m.slot_id),
-                                m.scene_label
-                            ),
-                            (_, None) => "빈 칸".to_string(),
-                        };
-                        button()
-                            .on_press(move || {
-                                match mode {
-                                    Some(SaveLoadMode::Save) => {
-                                        store.save_to_slot(slot.get_untracked().to_string())
+    let writing = mode == Some(SaveLoadMode::Save);
+    let slots = signal(Vec::<story_persistence::SlotMeta>::new());
+    let message = signal(String::from("저장 목록을 읽고 있어요…"));
+    let loading = signal(false);
+    spawn(async move {
+        match store.save_slots(writing).await {
+            Ok(rows) => {
+                message.set(if rows.is_empty() {
+                    "이 이야기의 저장 기록이 없어요.".into()
+                } else {
+                    String::new()
+                });
+                slots.set(rows);
+            }
+            Err(error) => message.set(error),
+        }
+    });
+
+    let title = match mode {
+        Some(SaveLoadMode::Save) => "저장",
+        _ => "불러오기",
+    };
+
+    modal_page(
+        title,
+        "닫기",
+        move || dialog.set(None),
+        view()
+            .gap_3()
+            .child(when(
+                move || !message.with(String::is_empty),
+                move || {
+                    text(move || message.get())
+                        .text_sm()
+                        .text_color(move || theme().muted_foreground)
+                },
+            ))
+            .child(each(
+                move || slots.get(),
+                |slot: &story_persistence::SlotMeta| slot.slot_id.clone(),
+                move |slot, _index| {
+                    let meta = slot.get_untracked();
+                    let occupied = !meta.story_id.is_empty();
+                    let slot_label = if meta.slot_id.starts_with("autosave") {
+                        "자동 저장"
+                    } else {
+                        &meta.slot_id
+                    };
+                    let primary_line = if occupied {
+                        meta.description
+                            .as_deref()
+                            .unwrap_or(&meta.scene_label)
+                            .to_string()
+                    } else {
+                        "빈 칸 — 여기에 저장".to_string()
+                    };
+                    let secondary_line = if occupied {
+                        Some(format!("{} · {slot_label}", meta.story_id))
+                    } else {
+                        None
+                    };
+                    button()
+                        .on_press(move || {
+                            let meta = slot.get_untracked();
+                            if !writing {
+                                loading.set(true);
+                                spawn(async move {
+                                    store.load_slot(meta.slot_id).await;
+                                    dialog.set(None);
+                                });
+                            } else if occupied {
+                                let answer = nsh_base::alert_dialog()
+                                    .title("저장 기록을 덮어쓸까요?")
+                                    .description(format!(
+                                        "{}의 {} 기록을 현재 이야기로 바꿉니다.",
+                                        meta.story_id, meta.slot_id
+                                    ))
+                                    .cancel("cancel", "취소")
+                                    .destructive("overwrite", "덮어쓰기")
+                                    .show();
+                                spawn(async move {
+                                    if answer.await.is_ok_and(|reply| {
+                                        reply.action.as_deref() == Some("overwrite")
+                                    }) {
+                                        store.save_to_slot(meta.slot_id, None, true);
+                                        dialog.set(None);
                                     }
-                                    _ => store.load_slot(slot.get_untracked().to_string()),
-                                }
+                                });
+                            } else {
+                                store.save_to_slot(meta.slot_id, None, false);
                                 dialog.set(None);
-                            })
-                            .disabled(mode == Some(SaveLoadMode::Load) && !occupied)
-                            .items_start()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().card)
-                            .px_4()
-                            .py_3()
-                            .gap_1()
-                            .hover(|s| {
-                                s.border_color(move || theme().ring)
-                                    .bg(move || theme().accent.opacity(0.5))
-                            })
-                            .active(|s| s.opacity(0.8))
-                            .focus_visible(|s| {
-                                s.outline(px(2.0))
-                                    .outline_offset(px(2.0))
-                                    .outline_color(move || theme().ring)
-                            })
-                            .disabled_style(|s| s.opacity(0.5))
-                            .child(
-                                text(row_label)
-                                    .text_sm()
-                                    .text_color(move || theme().foreground),
-                            )
-                    },
-                ))
-                .child(ghost_button("닫기", move || dialog.set(None))),
-        )
+                            }
+                        })
+                        .disabled(move || loading.get())
+                        .w_full()
+                        .min_h(px(56.0))
+                        .items_start()
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().card)
+                        .px_4()
+                        .py_3()
+                        .gap_1()
+                        .hover(|s| {
+                            s.border_color(move || theme().ring)
+                                .bg(move || theme().accent.opacity(0.45))
+                        })
+                        .active(|s| {
+                            let s = s.opacity(0.84);
+                            if reduce_motion() {
+                                s
+                            } else {
+                                s.scale(CARD_PRESS_SCALE)
+                            }
+                        })
+                        .transition_transform()
+                        .duration(FAST)
+                        .focus_visible(|s| {
+                            s.outline(px(2.0))
+                                .outline_offset(px(2.0))
+                                .outline_color(move || theme().ring)
+                        })
+                        .disabled_style(|s| s.opacity(0.45))
+                        .child(
+                            text(primary_line)
+                                .text_base()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if occupied {
+                                        theme().foreground
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }),
+                        )
+                        .child(secondary_line.map(|meta_text| {
+                            text(meta_text)
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground)
+                        }))
+                },
+            )),
+    )
 }

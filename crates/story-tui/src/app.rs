@@ -22,7 +22,7 @@ use ratatui_image::picker::Picker;
 use ratatui_image::sliced::SlicedProtocol;
 use story_core::engine_cmd::EngineCommand;
 use story_model::uuid::Uuid;
-use story_model::{ActionType, AppViewModel, Emotion, LocationId, ParsedAction, RelationshipStage};
+use story_model::{AppViewModel, Emotion, LocationId, ParsedAction, RelationshipStage};
 use story_model::{ProviderConfigSafe, ProviderHealth};
 use story_persistence::SlotMeta;
 
@@ -1694,52 +1694,7 @@ impl App {
     /// `original_text` stays verbatim. No `@` match keeps today's shape —
     /// same as before the cast roster existed.
     fn parsed_free_action(&self, text: &str) -> ParsedAction {
-        let trimmed = text.trim();
-        let mention = trimmed
-            .strip_prefix('@')
-            .and_then(|rest| self.mention_target(rest))
-            .filter(|(_, content)| !content.is_empty());
-        if let Some((member, content)) = mention {
-            return ParsedAction {
-                action_type: ActionType::GeneralAction,
-                target: Some(member.id.clone()),
-                intent: None,
-                tone: None,
-                content,
-                original_text: text.to_string(),
-                confidence: Some(0.0),
-            };
-        }
-        ParsedAction {
-            action_type: ActionType::GeneralAction,
-            target: None,
-            intent: None,
-            tone: None,
-            content: trimmed.to_string(),
-            original_text: text.to_string(),
-            confidence: Some(0.0),
-        }
-    }
-
-    /// Longest cast member whose name matches `rest` right after the `@`
-    /// (`(member, rest-after-name)`), or `None`. Longest wins so `한유나`
-    /// beats a shorter `유나`; case-insensitive on the latin part. A `:`
-    /// right after the name ("@유나: 안녕") is consumed, and an empty
-    /// remainder means no target — a bare `@이름` stays plain text.
-    fn mention_target(&self, rest: &str) -> Option<(&story_model::CharacterStatusView, String)> {
-        self.view
-            .cast
-            .iter()
-            .filter(|member| !member.name.is_empty())
-            .filter(|member| starts_with_case_insensitive(rest, &member.name))
-            .max_by_key(|member| member.name.chars().count())
-            .map(|member| {
-                let consumed = member.name.chars().count();
-                let remainder = rest.chars().skip(consumed).collect::<String>();
-                let remainder = remainder.trim_start();
-                let remainder = remainder.strip_prefix(':').unwrap_or(remainder);
-                (member, remainder.trim().to_string())
-            })
+        story_core::action_parse::player_input(text, &self.view.cast)
     }
 
     /// Consume a story-screen `[` (이전 변형) request — the host dispatches
@@ -3698,16 +3653,6 @@ fn emotion_label(emotion: Emotion) -> &'static str {
     }
 }
 
-/// Char-wise case-insensitive prefix check. Char-based (not byte-based) so a
-/// latin name matches regardless of case without any multi-byte slicing.
-fn starts_with_case_insensitive(text: &str, prefix: &str) -> bool {
-    text.chars().count() >= prefix.chars().count()
-        && text
-            .chars()
-            .zip(prefix.chars())
-            .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
-}
-
 /// Join keys for the keys-editor prefill: commas and backslashes inside a
 /// key are escaped, so the only bare commas in the edited string separate
 /// keys and `\,` round-trips a literal comma.
@@ -5343,6 +5288,7 @@ mod tests {
             },
             generation_id: Uuid::new_v4(),
             narration_source_en: None,
+            media: None,
         }
     }
 
@@ -5546,6 +5492,7 @@ mod tests {
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: Uuid::new_v4(),
                 narration_source_en: None,
+                media: None,
             }
         }
 
@@ -5611,6 +5558,7 @@ mod tests {
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: Uuid::new_v4(),
                 narration_source_en: None,
+                media: None,
             },
             story_model::HistoryEntry {
                 id: Uuid::new_v4(),
@@ -5623,6 +5571,7 @@ mod tests {
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: Uuid::new_v4(),
                 narration_source_en: None,
+                media: None,
             },
         ];
 
@@ -5657,6 +5606,7 @@ mod tests {
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: g1,
                 narration_source_en: None,
+                media: None,
             },
             story_model::HistoryEntry {
                 id: Uuid::new_v4(),
@@ -5669,6 +5619,7 @@ mod tests {
                 applied_patch: story_model::StatePatch::default(),
                 generation_id: g2,
                 narration_source_en: None,
+                media: None,
             },
         ];
 

@@ -27,6 +27,7 @@ pub use semver;
 pub use serde_json;
 pub use uuid;
 
+pub mod asset;
 pub mod change_log;
 pub mod choice;
 pub mod condition;
@@ -44,6 +45,7 @@ pub mod provider_dto;
 pub mod rules;
 pub mod save;
 pub mod state;
+pub mod timeline;
 pub mod turn;
 pub mod view;
 
@@ -89,6 +91,7 @@ pub use rules::{
 };
 pub use save::{SaveEnvelope, SavePayload};
 pub use state::{CharacterState, ChoiceRef, GameState};
+pub use timeline::{MediaCue, MediaCueViolation, ParagraphBlock};
 pub use turn::{GeneratedTurn, GenerationWarning, ParsedAction, TokenUsage, TurnSummary};
 pub use view::{
     AppViewModel, CharacterStatusView, ChoiceView, DomainErrorView, LoadingState, Screen,

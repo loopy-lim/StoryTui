@@ -113,6 +113,8 @@ pub const ENGINE_GENERATION_IN_FLIGHT: &str = "engine_generation_in_flight";
 pub const ENGINE_UNKNOWN_CHOICE: &str = "engine_unknown_choice";
 /// `SubmitChoice` arrived when no choices are available yet.
 pub const ENGINE_NO_CHOICES: &str = "engine_no_choices";
+/// `SetTurnMedia` carried a cue list that failed `story_model::timeline::validate_media`.
+pub const ENGINE_INVALID_MEDIA_CUE: &str = "engine_invalid_media_cue";
 
 /// A `TurnSummary` asserted facts/changes without any `source_history_ids`
 /// anchor (ST-030 source-coverage).

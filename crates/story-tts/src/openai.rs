@@ -35,6 +35,7 @@ impl OpenAiTtsBackend {
             client: reqwest::Client::builder()
                 // A scene of narration synthesizes in a few seconds; cap the
                 // wait so a stuck endpoint only delays one background task.
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(120))
                 .build()
                 .expect("reqwest client builds with valid config"),
@@ -66,7 +67,15 @@ impl OpenAiTtsBackend {
         if !status.is_success() {
             return Err(TtsError::Protocol(format!("HTTP {}", status.as_u16())));
         }
-        Ok(response.bytes().await?.to_vec())
+        let mut response = response;
+        let mut audio = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if audio.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+                return Err(TtsError::Protocol("audio exceeds 16 MiB".into()));
+            }
+            audio.extend_from_slice(&chunk);
+        }
+        Ok(audio)
     }
 }
 

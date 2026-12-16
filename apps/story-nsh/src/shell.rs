@@ -8,6 +8,7 @@ use crate::pages::{home_page, settings_page, story_page};
 
 /// The whole app below the window: a stack whose root is the library.
 pub(crate) fn shell() -> impl IntoElement {
+    let store = crate::store::Store::from_context();
     nav_stack().flex_1().child(each(
         nav::open_routes,
         |route: &nav::Route| route_label(route),
@@ -18,7 +19,7 @@ pub(crate) fn shell() -> impl IntoElement {
                 nav::Route::Settings => settings_page(),
             };
             page.key(route_label(&route.get_untracked()))
-                .on_dismiss(move || nav::pop_to_depth(depth.get_untracked()))
+                .on_dismiss(move || store.dismiss_page(depth.get_untracked()))
         },
     ))
 }

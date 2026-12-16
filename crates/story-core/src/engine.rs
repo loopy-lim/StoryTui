@@ -28,14 +28,16 @@ use story_model::uuid::Uuid;
 use story_model::{
     ActionType, AppViewModel, CharacterId, CharacterState, ChoiceRef, DirectorPlan,
     DirectorRequest, DomainErrorView, Emotion, GameState, GeneratedTurnDraft, HistoryEntry,
-    LoadingState, PackMetadata, ParsedAction, SavePayload, Screen, StateChangeLog, StatePatch,
-    StoryPack, StoryRules, TruncationStatus, TurnRequest, TurnSummary, WriterFinish, WriterRequest,
+    LoadingState, MediaCue, PackMetadata, ParsedAction, SavePayload, Screen, StateChangeLog,
+    StatePatch, StoryPack, StoryRules, TruncationStatus, TurnRequest, TurnSummary, WriterFinish,
+    WriterRequest,
 };
 
 use crate::director::{ValidatedPlan, validate_plan};
 use crate::engine_cmd::{EngineCommand, EngineEffect};
 use crate::error::{
-    CoreError, ENGINE_GENERATION_IN_FLIGHT, ENGINE_NO_CHOICES, ENGINE_UNKNOWN_CHOICE,
+    CoreError, ENGINE_GENERATION_IN_FLIGHT, ENGINE_INVALID_MEDIA_CUE, ENGINE_NO_CHOICES,
+    ENGINE_UNKNOWN_CHOICE,
 };
 use crate::prompt_context::{build_prompt, build_prompt_with_choice};
 use crate::reducer::{ApplyResult, apply_patch};
@@ -562,6 +564,11 @@ pub fn reduce(
         EngineCommand::DeleteHistoryFrom { entry_id } => {
             Ok(reduce_delete_history_from(state, pack, entry_id))
         }
+        EngineCommand::SetTurnMedia {
+            entry_id,
+            generation_id,
+            media,
+        } => reduce_set_turn_media(state, pack, entry_id, generation_id, media),
         EngineCommand::DismissError => Ok(reduce_dismiss_error(state, pack)),
         EngineCommand::Quit => Ok(Transition::identity(clone_state(state))),
     }?;
@@ -2238,6 +2245,7 @@ fn reduce_edit_history_narration(
     // `narration_source_en` would keep feeding EN-first prompts (and the
     // translation-repair anchor) text that no longer matches the narration.
     next.game.history[index].narration_source_en = None;
+    invalidate_media(&mut next.game.history[index]);
     next.game.revision = next.game.revision.saturating_add(1);
     if edited_turn == next.game.turn
         && let Some((turn, slot, variants)) = next.current_variants.as_mut()
@@ -2290,6 +2298,76 @@ fn reduce_delete_history_from(state: &EngineState, pack: &StoryPack, entry_id: U
     reduce_restore_checkpoint(state, pack, checkpoint_id)
 }
 
+/// Handle [`EngineCommand::SetTurnMedia`]: record the cue list on the latest
+/// committed turn. Post-commit only — identity while blocked, before the
+/// first commit, and for any `entry_id` / `generation_id` other than the
+/// latest entry's: a selection computed for a turn that was undone and
+/// regenerated since arrives as a stale pair and must not land on the new
+/// prose. The cues are validated against the entry's paragraph count and
+/// stored in paragraph order, so one selection always serializes one way.
+/// A list identical to what the entry already holds is not a change: nothing
+/// is republished or persisted. `None → Some([])` IS a change — it turns
+/// "not selected yet" into a recorded no-match the host must not search
+/// again.
+fn reduce_set_turn_media(
+    state: &EngineState,
+    pack: &StoryPack,
+    entry_id: Uuid,
+    generation_id: Uuid,
+    mut media: Vec<MediaCue>,
+) -> Result<Transition, CoreError> {
+    if state.retry_pending.is_some() || state.pending.as_ref().is_some_and(|p| !p.choice_refresh) {
+        return Ok(Transition::identity(clone_state(state)));
+    }
+    let Some(index) = state.game.history.len().checked_sub(1) else {
+        return Ok(Transition::identity(clone_state(state)));
+    };
+    let entry = &state.game.history[index];
+    if entry.id != entry_id || entry.generation_id != generation_id {
+        return Ok(Transition::identity(clone_state(state)));
+    }
+    let paragraph_count = story_model::timeline::paragraphs(&entry.narration).len();
+    story_model::timeline::validate_media(&media, paragraph_count).map_err(|violation| {
+        CoreError::invalid_command(ENGINE_INVALID_MEDIA_CUE, violation.to_string())
+    })?;
+    media.sort_by_key(|cue| cue.paragraph);
+    if entry.media.as_deref() == Some(media.as_slice()) {
+        return Ok(Transition::identity(clone_state(state)));
+    }
+    let mut next = clone_state(state);
+    next.game.history[index].media = Some(media);
+    next.game.revision = next.game.revision.saturating_add(1);
+    // Same-identity upsert as an edit: no new rewind target, but the ring's
+    // (and the save payload's) current-turn snapshot must carry the cues.
+    if let Some(refresh) = next.pending.as_mut() {
+        refresh.checkpoint = next.game.clone();
+    }
+    upsert_current_checkpoint(&mut next.checkpoints, &next.game);
+    let view = build_view(&next, pack, next.pending.as_ref(), None);
+    let mut effects = vec![EngineEffect::PublishView(Box::new(view))];
+    if next.autosave_on_accept {
+        effects.push(EngineEffect::PersistStableState {
+            slot_id: AUTOSAVE_SLOT.to_string(),
+            description: Some(format!("턴 {} (미디어)", next.game.turn)),
+        });
+    }
+    Ok(Transition {
+        state: next,
+        effects,
+        audit: Vec::new(),
+    })
+}
+
+/// Replace a turn's recorded cues with an empty list once its prose has been
+/// replaced wholesale: the cues described text that no longer exists, and the
+/// engine holds no catalog to search again. `None` (never selected) is left
+/// alone so the host's automatic selection still applies to the new prose.
+fn invalidate_media(entry: &mut HistoryEntry) {
+    if entry.media.is_some() {
+        entry.media = Some(Vec::new());
+    }
+}
+
 /// Handle [`EngineCommand::CycleTurnVariant`]: rotate the last committed
 /// turn's narration through its variant list (wrapping). Post-commit only —
 /// identity while a generation is in flight or an error overlay is up, when
@@ -2316,6 +2394,7 @@ fn reduce_cycle_turn_variant(state: &EngineState, pack: &StoryPack, delta: i32) 
         // prompts prose that no longer matches the displayed narration.
         entry.narration = variants[next_index].clone();
         entry.narration_source_en = None;
+        invalidate_media(entry);
     }
     next.game.revision = next.game.revision.saturating_add(1);
     next.current_variants = Some((*turn, next_index, variants.clone()));
@@ -2924,6 +3003,7 @@ fn assemble_accepted_2stage_turn(
         applied_patch: validated.plan.proposed_patch.clone(),
         generation_id: pending.generation_id,
         narration_source_en: None,
+        media: None,
     };
     game.history.push(entry);
     push_recent_summary(&mut game, turn_digest(&writer.narration, None));
@@ -3044,6 +3124,7 @@ fn assemble_accepted_turn(
         // EN-first sessions pair the committed Korean narration with the
         // English source it was translated from; `None` on the native path.
         narration_source_en: draft.narration_source_en.clone(),
+        media: None,
     };
     game.history.push(entry);
     let digest = validated_turn_digest(&draft.narration, &draft.summary, &game.history);
@@ -4183,6 +4264,7 @@ mod tests {
             applied_patch: StatePatch::default(),
             generation_id: Uuid::new_v4(),
             narration_source_en: None,
+            media: None,
         }
     }
 

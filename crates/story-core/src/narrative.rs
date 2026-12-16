@@ -492,6 +492,7 @@ mod tests {
             applied_patch: patch,
             generation_id: story_model::uuid::Uuid::nil(),
             narration_source_en: None,
+            media: None,
         }
     }
 

@@ -40,6 +40,7 @@ fn entry(id: Uuid, turn: u32) -> HistoryEntry {
         applied_patch: StatePatch::default(),
         generation_id: Uuid::nil(),
         narration_source_en: None,
+        media: None,
     }
 }
 

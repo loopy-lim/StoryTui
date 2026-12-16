@@ -25,7 +25,7 @@ use tempfile::NamedTempFile;
 /// Atomic write with backup rotation.
 ///
 /// `bak_generations` controls how many `.bak` / `.bak.N` files are kept:
-/// `0` keeps none (the existing file is unlinked before the rename), `N>0`
+/// `0` keeps none, `N>0`
 /// keeps up to `N` prior generations (`.bak`, then `.bak.1`, `.bak.2`, ...).
 pub fn atomic_write_json(path: &Path, bytes: &[u8], bak_generations: usize) -> std::io::Result<()> {
     let parent = path
@@ -78,15 +78,8 @@ fn rotate_and_persist(
     path: &Path,
     bak_generations: usize,
 ) -> std::io::Result<()> {
-    if path.exists() {
-        if bak_generations == 0 {
-            // No backup wanted: remove the existing file so the rename lands
-            // cleanly. (This is still atomic from the reader's perspective
-            // because the rename itself is atomic; we just don't keep a .bak.)
-            fs::remove_file(path)?;
-        } else {
-            rotate_backups(path, bak_generations)?;
-        }
+    if bak_generations > 0 && path.try_exists()? {
+        rotate_backups(path, bak_generations)?;
     }
     // Step 4 — atomic rename via tempfile's `persist`. Consumes `temp`.
     temp.persist(path).map_err(|e| e.error)?;
@@ -97,46 +90,34 @@ fn rotate_and_persist(
 /// - `path.bak.(N-1)` → `path.bak.N` (drop the last if it exceeds `bak_generations`)
 /// - ...
 /// - `path.bak` → `path.bak.1`
-/// - `path` → `path.bak`
-///
-/// After rotation, `path` is gone (the caller renames the temp into place).
+/// - Snapshot `path` as `path.bak` without unlinking the live slot.
 fn rotate_backups(path: &Path, bak_generations: usize) -> std::io::Result<()> {
     debug_assert!(bak_generations > 0);
-    // Drop the oldest generation if it would exceed the cap.
-    // We keep `.bak`, `.bak.1`, ..., `.bak.(bak_generations-1)` = bak_generations total.
-    let oldest = format!("{}.bak.{}", path.display(), bak_generations - 1);
-    let oldest = PathBuf::from(oldest);
-    if oldest.exists() {
-        let _ = fs::remove_file(&oldest);
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io_err("expected a regular save file"));
     }
-    // Shift `.bak.(n)` → `.bak.(n+1)` from high to low so we don't clobber.
-    if bak_generations > 1 {
-        let mut n = bak_generations - 1;
-        while n > 1 {
-            n -= 1;
-            let src = PathBuf::from(format!("{}.bak.{n}", path.display()));
-            let dst = PathBuf::from(format!("{}.bak.{}", path.display(), n + 1));
-            if src.exists() {
-                // Rename; if dst somehow exists (shouldn't), remove first.
-                if dst.exists() {
-                    let _ = fs::remove_file(&dst);
-                }
-                fs::rename(&src, &dst)?;
-            }
+    let mut backup = NamedTempFile::new_in(path.parent().ok_or_else(|| io_err("missing parent"))?)?;
+    std::io::copy(&mut File::open(path)?, &mut backup)?;
+    backup.as_file().sync_all()?;
+    for generation in (1..bak_generations).rev() {
+        let src = backup_path(path, generation - 1);
+        if src.try_exists()? {
+            fs::rename(src, backup_path(path, generation))?;
         }
     }
-    // `.bak` → `.bak.1`
-    let bak = PathBuf::from(format!("{}.bak", path.display()));
-    if bak.exists() {
-        let bak1 = PathBuf::from(format!("{}.bak.1", path.display()));
-        if bak1.exists() {
-            let _ = fs::remove_file(&bak1);
-        }
-        fs::rename(&bak, &bak1)?;
-    }
-    // `path` → `.bak`
-    fs::rename(path, &bak)?;
+    backup
+        .persist(backup_path(path, 0))
+        .map_err(|error| error.error)?;
     Ok(())
+}
+
+pub(crate) fn backup_path(path: &Path, generation: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    if generation > 0 {
+        name.push(format!(".{generation}"));
+    }
+    name.into()
 }
 
 /// Best-effort directory fsync. On macOS/Linux this flushes the directory
@@ -160,6 +141,23 @@ fn io_err(msg: &'static str) -> std::io::Error {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn rotating_backups_keeps_the_live_slot_readable_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("save.json");
+        fs::write(&path, b"first").unwrap();
+        rotate_backups(&path, 1).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        fs::write(&path, b"second").unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("save.json.bak")).unwrap(),
+            b"first"
+        );
+        rotate_backups(&path, 1).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert!(!dir.path().join("save.json.bak.1").exists());
+    }
 
     #[test]
     fn creates_file_when_absent() {

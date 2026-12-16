@@ -133,7 +133,23 @@ impl SaveStore {
             return Err(SaveError::InvalidSlotId(slot_id.to_string()));
         }
         let path = self.slot_path(slot_id).map_err(SaveError::Io)?;
-        let bytes = fs::read(&path).map_err(|e| {
+        Self::load_path(slot_id, &path)
+    }
+
+    pub fn load_backup(&self, slot_id: &str, generation: usize) -> Result<SaveEnvelope, SaveError> {
+        if !validate_slot_id(slot_id) || generation >= self.bak_generations {
+            return Err(SaveError::InvalidSlotId(slot_id.to_owned()));
+        }
+        let path = self.slot_path(slot_id).map_err(SaveError::Io)?;
+        let path = crate::atomic_write::backup_path(&path, generation);
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(SaveError::MissingSlot(slot_id.to_owned()));
+        }
+        Self::load_path(slot_id, &path)
+    }
+
+    fn load_path(slot_id: &str, path: &Path) -> Result<SaveEnvelope, SaveError> {
+        let bytes = fs::read(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 SaveError::MissingSlot(slot_id.to_string())
             } else {

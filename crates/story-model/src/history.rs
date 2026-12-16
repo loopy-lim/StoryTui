@@ -23,6 +23,15 @@ pub struct HistoryEntry {
     /// absent from newly written saves when unused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narration_source_en: Option<String>,
+    /// Pictures attached to paragraphs of `narration`, at most one per
+    /// paragraph, in paragraph order. `None` until a selection is recorded
+    /// (every entry written before the field existed), `Some([])` for a
+    /// selection that found nothing or was invalidated by a prose edit — see
+    /// [`crate::timeline`] for the contract. Optional with a serde default so
+    /// older saves keep loading; absent from newly written saves while unset,
+    /// which keeps their bytes (and checksums) unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<crate::MediaCue>>,
     /// The player's parsed action for this turn, if any.
     pub player_action: Option<ParsedAction>,
     /// Choices that were offered.

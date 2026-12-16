@@ -3,9 +3,21 @@
 //! base controls themselves.
 
 mod button;
+mod controls;
+mod dialog;
+mod input;
+mod menu;
+pub mod motion;
 mod parts;
 
-pub use button::{ghost_button, primary_button};
+pub use button::{
+    choice_chip, danger_ghost_button, ghost_button, primary_button, secondary_button,
+};
+pub use controls::{segmented_tabs, select_control, toggle_switch};
+pub use dialog::modal_page;
+pub use input::{composer_input, field, text_input, textarea};
+pub use menu::{menu_danger_row, menu_divider, menu_row, menu_section_label, overflow_menu};
 pub use parts::{
-    card, empty_state, notice_banner, page_header, risk_badge, section_title, spinner_row,
+    Tone, card, empty_state, notice_banner, page_header, page_header_with_action, risk_badge,
+    section_title, separator, spinner_row, status_badge, uses_custom_header,
 };

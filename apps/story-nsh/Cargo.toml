@@ -3,11 +3,12 @@ name = "story-nsh"
 description = "StoryTUI as a Native Shell (NSH) app: mobile + desktop."
 version = "0.1.0"
 edition.workspace = true
+rust-version = "1.97"
 license.workspace = true
 
 [dependencies]
-nsh-core = "0.6.1"
-nsh-base = "0.6.1"
+nsh-core = "0.9.0"
+nsh-base = "0.9.0"
 env_logger = "0.11"
 include_dir = "0.7"
 serde = { workspace = true }
@@ -15,20 +16,27 @@ serde_json = { workspace = true }
 story-model = { workspace = true }
 story-core = { workspace = true }
 story-provider = { workspace = true }
+story-runtime.workspace = true
+story-assets.workspace = true
+story-tts.workspace = true
+tempfile.workspace = true
+url = "2.5"
+story-import.workspace = true
+tokio.workspace = true
 story-persistence = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.6.1", default-features = false, features = ["term", "svg", "net"] }
+nsh-platform-linux = { version = "0.9.0", default-features = false, features = ["term", "svg", "net"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.6.1", default-features = false, features = ["term", "svg"] }
+nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["term", "svg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.6.1", default-features = false, features = ["term", "svg", "net"] }
+nsh-platform-windows = { version = "0.9.0", default-features = false, features = ["term", "svg", "net"] }
 
 [dev-dependencies]
-nsh-engine = "0.6.1"
-nsh-testing = { version = "0.6.1", features = ["live"] }
-tempfile = { workspace = true }
+wiremock.workspace = true
+nsh-engine = "0.9.0"
+nsh-testing = { version = "0.9.0", features = ["live"] }

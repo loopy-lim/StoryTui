@@ -345,6 +345,7 @@ fn seed_chat_history(
             applied_patch: story_model::StatePatch::default(),
             generation_id: story_model::uuid::Uuid::new_v4(),
             narration_source_en: None,
+            media: None,
         })
         .collect();
     let turn_count = entries.len();

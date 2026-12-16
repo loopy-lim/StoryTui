@@ -1,0 +1,19 @@
+[package]
+name = "story-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+story-model.workspace = true
+story-core.workspace = true
+story-provider.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+story-persistence.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

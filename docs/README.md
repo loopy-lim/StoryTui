@@ -4,6 +4,8 @@ StoryTUI의 제품 요구사항, 설계 결정, 기술 명세, 구현 순서와 
 
 ## 구현 시작점
 
+- [NSH 이행 기록과 런타임 검증 범위](NSH-MIGRATION.md)
+
 - [구현 핸드오프 계획](./StoryTUI_Implementation_Handoff_KO.md) — 구현 담당자가 따라갈 W0~W11 작업 순서, 소유권, 테스트와 중단 게이트
 - [기존 구현 계획](./StoryTUI_Implementation_Plan_KO.md) — M0~M9 마일스톤 계획
 - [개발 백로그](./StoryTUI_Backlog_KO.md) — ST-001~ST-036 작업 티켓

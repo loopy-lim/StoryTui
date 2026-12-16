@@ -49,9 +49,26 @@ pub fn emit_pack(
     options: &ImportOptions,
     report: &mut ImportReport,
 ) -> Result<(), String> {
+    emit_named(
+        parsed,
+        sidecar_book,
+        out_dir,
+        options,
+        report,
+        &slugify(&parsed.canonical.name),
+    )
+}
+
+pub(crate) fn emit_named(
+    parsed: &ParsedCard,
+    sidecar_book: Option<NormalizedBook>,
+    out_dir: &Path,
+    options: &ImportOptions,
+    report: &mut ImportReport,
+    story_id: &str,
+) -> Result<(), String> {
     let card = &parsed.canonical;
-    let slug = slugify(&card.name);
-    let character_id = slug.clone();
+    let character_id = slugify(&card.name);
 
     if out_dir.exists() {
         if !options.force {
@@ -134,7 +151,7 @@ pub fn emit_pack(
     );
 
     // --- emit files -------------------------------------------------------------
-    write_story_toml(out_dir, &slug, &card.name, options)?;
+    write_story_toml(out_dir, story_id, &card.name, options)?;
     write_characters_toml(
         out_dir,
         &character_id,
@@ -286,6 +303,7 @@ pub fn emit_pack(
             out_dir.display()
         )
     })?;
+    crate::index_media::index(parsed, out_dir, &character_id, report)?;
     report.loader_verified = true;
     Ok(())
 }

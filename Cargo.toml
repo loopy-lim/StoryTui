@@ -3,8 +3,10 @@ resolver = "3"
 members = [
     "crates/story-model",
     "crates/story-core",
+    "crates/story-assets",
     "crates/story-import",
     "crates/story-provider",
+    "crates/story-runtime",
     "crates/story-persistence",
     "crates/story-tts",
     "crates/story-tui",
@@ -60,8 +62,10 @@ insta = "1.48.0"
 wiremock = "0.6"
 story-model = { path = "crates/story-model" }
 story-core = { path = "crates/story-core" }
+story-assets = { path = "crates/story-assets" }
 story-import = { path = "crates/story-import" }
 story-provider = { path = "crates/story-provider" }
+story-runtime = { path = "crates/story-runtime" }
 story-persistence = { path = "crates/story-persistence" }
 story-tts = { path = "crates/story-tts" }
 story-tui = { path = "crates/story-tui" }

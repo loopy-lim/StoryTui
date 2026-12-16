@@ -227,6 +227,7 @@ fn fixture(reversed: bool) -> (StoryPack, GameState, Vec<HistoryEntry>) {
             applied_patch: StatePatch::default(),
             generation_id: uuid::Uuid::nil(),
             narration_source_en: None,
+            media: None,
         },
         HistoryEntry {
             id: uuid::Uuid::nil(),
@@ -239,6 +240,7 @@ fn fixture(reversed: bool) -> (StoryPack, GameState, Vec<HistoryEntry>) {
             applied_patch: StatePatch::default(),
             generation_id: uuid::Uuid::nil(),
             narration_source_en: None,
+            media: None,
         },
     ];
 
@@ -449,6 +451,7 @@ fn recap_history_entry(turn: u32, narration: &str) -> HistoryEntry {
         applied_patch: StatePatch::default(),
         generation_id: uuid::Uuid::nil(),
         narration_source_en: None,
+        media: None,
     }
 }
 

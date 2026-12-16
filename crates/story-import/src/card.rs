@@ -12,6 +12,7 @@
 use base64::Engine as _;
 use serde::Deserialize;
 
+use crate::media::ExtractedMedia;
 use crate::worldinfo::{self, NormalizedBook};
 
 /// A decoded card ready for scaffolding.
@@ -29,6 +30,11 @@ pub struct ParsedCard {
     /// Global lorebook recovered from a RisuAI `module.risum` container entry
     /// (`.charx` only); merged into the pack book by the scaffold.
     pub risum_book: Option<NormalizedBook>,
+    /// Additional media unpacked from the card container (`.charx` only):
+    /// every referenced asset beyond the avatar and background that verified
+    /// as image, audio or video. The importer does not store these — the
+    /// caller saves them as content-addressed blobs.
+    pub media: Vec<ExtractedMedia>,
     /// The original card JSON, preserved byte-for-byte in the pack.
     pub raw: serde_json::Value,
     /// Detected spec label for the report (`chara_card_v2`, `v1`, ...).
@@ -160,6 +166,7 @@ pub fn parse_card_json(text: &str) -> Result<ParsedCard, String> {
         card_data: card,
         notes,
         risum_book: None,
+        media: Vec::new(),
         raw,
         spec_label,
     })
@@ -233,11 +240,30 @@ impl CardAsset {
         self.r#type.as_deref().unwrap_or(self.kind.as_str())
     }
 
-    /// `true` for avatar/icon assets — the only assets the pack can carry.
+    /// `true` for avatar/icon assets.
     pub(crate) fn is_avatar(&self) -> bool {
         let kind = self.asset_kind();
         kind.contains("avatar") || kind == "icon"
     }
+}
+
+/// Index of the asset [`extract_asset_avatar`] decodes: the first
+/// avatar-kind `data:` URI in card order. CHARX media extraction skips it so
+/// the avatar is never reported or unpacked twice.
+pub(crate) fn data_avatar_asset_index(assets: &[CardAsset]) -> Option<usize> {
+    assets
+        .iter()
+        .position(|asset| asset.is_avatar() && asset.uri.starts_with("data:"))
+}
+
+/// Index of the asset [`extract_asset_background`] decodes: the first
+/// background-kind asset, when it is a `data:` URI (the pass stops at the
+/// first background asset whatever its URI).
+pub(crate) fn data_background_asset_index(assets: &[CardAsset]) -> Option<usize> {
+    let first = assets
+        .iter()
+        .position(|asset| asset.asset_kind().contains("background"))?;
+    assets[first].uri.starts_with("data:").then_some(first)
 }
 
 /// `data` object for V2/V3 cards, top level for V1 (or spec-less V2 exports).
@@ -636,6 +662,29 @@ mod tests {
         let avatar = parsed.canonical.avatar.expect("data uri avatar");
         assert_eq!(avatar.extension, "png");
         assert_eq!(avatar.bytes, b"fakepng");
+    }
+
+    #[test]
+    fn data_asset_selectors_mirror_extraction() {
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"x");
+        let assets: Vec<CardAsset> = serde_json::from_value(serde_json::json!([
+            {"type": "icon", "uri": "https://example.com/a.png"},
+            {"type": "icon", "uri": format!("data:image/png;base64,{payload}"), "name": "a"},
+            {"type": "icon", "uri": format!("data:image/png;base64,{payload}"), "name": "b"},
+            {"type": "background", "uri": "embeded://bg.png"},
+            {"type": "background", "uri": format!("data:image/png;base64,{payload}")}
+        ]))
+        .expect("assets");
+        assert_eq!(data_avatar_asset_index(&assets), Some(1));
+        assert_eq!(
+            data_background_asset_index(&assets),
+            None,
+            "the first background asset decides, embeded here"
+        );
+        assert!(extract_asset_avatar(&assets).0.is_some());
+        assert!(extract_asset_background(&assets).0.is_none());
+        assert_eq!(data_avatar_asset_index(&[]), None);
+        assert_eq!(data_background_asset_index(&[]), None);
     }
 
     // --- synthetic PNG helpers (no image decoding; chunk framing only) ------

@@ -1312,13 +1312,7 @@ impl crate::provider::LlmProvider for OpenAiCompatibleProvider {
         let generation_id = request.generation_id;
 
         let summary = self
-            .run_sse_stream(&body, &cancel, |text| {
-                // Forward to the sink; ignore a full channel (the host may
-                // have dropped the receiver).
-                let _ = sink.try_send(WriterEvent::Chunk {
-                    text: text.to_string(),
-                });
-            })
+            .run_sse_stream(&body, &cancel, &sink, &mut false, str::to_owned)
             .await?;
 
         if !summary.saw_done {
@@ -1501,16 +1495,7 @@ impl crate::provider::LlmProvider for OpenAiCompatibleProvider {
         // the non-streaming fallback below (same discipline as the turn path).
         let mut emitted = false;
         let stream_result = self
-            .run_sse_stream(&body, &cancel, |text| {
-                if sink
-                    .try_send(WriterEvent::Chunk {
-                        text: text.to_string(),
-                    })
-                    .is_ok()
-                {
-                    emitted = true;
-                }
-            })
+            .run_sse_stream(&body, &cancel, &sink, &mut emitted, str::to_owned)
             .await;
         // A body that ends without `[DONE]` is a protocol error so partial
         // translations never commit — folded into the fallback decision so a
@@ -1622,10 +1607,12 @@ impl OpenAiCompatibleProvider {
         &self,
         body: &ChatCompletionRequest,
         cancel: &CancellationToken,
+        sink: &Sender<WriterEvent>,
+        emitted: &mut bool,
         mut on_text: F,
     ) -> Result<SseStreamSummary, ProviderError>
     where
-        F: FnMut(&str),
+        F: FnMut(&str) -> String,
     {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
@@ -1680,7 +1667,14 @@ impl OpenAiCompatibleProvider {
                                                 && !text.is_empty()
                                             {
                                                 full_text.push_str(&text);
-                                                on_text(&text);
+                                                let text = on_text(&text);
+                                                if !text.is_empty() {
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                                                        sent = sink.send(WriterEvent::Chunk { text }) => *emitted |= sent.is_ok(),
+                                                    }
+                                                }
                                             }
                                             if let Some(u) = parsed.usage {
                                                 usage = Some(u);
@@ -1749,24 +1743,10 @@ impl OpenAiCompatibleProvider {
         // Only the decoded narration prose is surfaced; JSON tokens stay
         // invisible. `emitted` gates the caller's non-streaming fallback, so
         // it must be latched even when the pump below ends in an error.
-        let mut emitted_local = false;
         let mut extractor = crate::narration_stream::NarrationStreamExtractor::new();
-        let pump = self
-            .run_sse_stream(&body, cancel, |text| {
-                let narration = extractor.feed(text);
-                if !narration.is_empty()
-                    && sink
-                        .try_send(WriterEvent::Chunk { text: narration })
-                        .is_ok()
-                {
-                    emitted_local = true;
-                }
-            })
-            .await;
-        if emitted_local {
-            *emitted = true;
-        }
-        let summary = pump?;
+        let summary = self
+            .run_sse_stream(&body, cancel, sink, emitted, |text| extractor.feed(text))
+            .await?;
 
         if !summary.saw_done {
             // Some OpenAI-compatible servers/proxies close the body after

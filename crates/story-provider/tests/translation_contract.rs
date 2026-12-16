@@ -227,6 +227,34 @@ async fn translate_5xx_then_200_recovers() {
 }
 
 #[tokio::test]
+async fn translation_burst_preserves_every_chunk_on_a_small_channel() {
+    let server = MockServer::start().await;
+    let mut body = (0..65)
+        .map(|i| delta_event(&format!("조각{i} ")))
+        .collect::<String>();
+    body.push_str("data: [DONE]\n\n");
+    Mock::given(method("POST"))
+        .respond_with(sse_response(body.into_bytes()))
+        .mount(&server)
+        .await;
+    let provider = OpenAiCompatibleProvider::new(cfg_for(&server)).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let stream = provider.translate_stream(translation_request(), tx, CancellationToken::new());
+    let drain = async move {
+        let mut preview = String::new();
+        while let Some(event) = rx.recv().await {
+            if let WriterEvent::Chunk { text } = event {
+                preview.push_str(&text);
+            }
+        }
+        preview
+    };
+    let (result, preview) = tokio::join!(stream, drain);
+    assert_eq!(preview.trim(), result.unwrap().text.trim());
+    assert_eq!(preview.split_whitespace().count(), 65);
+}
+
+#[tokio::test]
 async fn translate_stream_forwards_deltas_in_order_and_returns_full_text_and_usage() {
     // Three raw-prose deltas (translation output is NOT run through the
     // narration JSON extractor), a usage frame, then [DONE].

@@ -19,6 +19,7 @@ story-import.workspace = true
 regex.workspace = true
 story-model.workspace = true
 story-provider.workspace = true
+story-runtime.workspace = true
 story-persistence.workspace = true
 story-tts.workspace = true
 story-tui.workspace = true
