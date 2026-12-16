@@ -124,8 +124,7 @@ async fn translation_success_failure_and_cancellation_are_distinct() {
     );
 }
 
-#[tokio::test]
-async fn cancelling_a_pending_call_does_not_report_a_provider_failure() {
+fn opening_request() -> (story_model::uuid::Uuid, story_model::TurnRequest) {
     let pack = PackLoader::load(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stories/rainy-reunion"),
     )
@@ -147,6 +146,26 @@ async fn cancelling_a_pending_call_does_not_report_a_provider_failure() {
             _ => None,
         })
         .unwrap();
+    (id, request)
+}
+
+#[test]
+fn single_turn_and_choice_refresh_use_distinct_models() {
+    let models = StageModels {
+        writer: "writer".into(),
+        choice: "helper".into(),
+        ..Default::default()
+    };
+    for (refresh, expected) in [(false, "writer"), (true, "helper")] {
+        let mut stage = Stage::Turn(opening_request().1);
+        models.apply(&mut stage, refresh);
+        assert!(matches!(stage, Stage::Turn(request) if request.model == expected));
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_call_does_not_report_a_provider_failure() {
+    let (id, request) = opening_request();
     let provider = MockProvider::new("offline").with(MockResponse::Timeout { ms: 60_000 });
     let token = CancellationToken::new();
     let (sink, _events) = mpsc::channel(1);

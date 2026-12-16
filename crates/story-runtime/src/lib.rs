@@ -33,7 +33,8 @@ impl StageModels {
             Stage::Director(request) => (&mut request.model, &self.director),
             Stage::Writer(request) => (&mut request.model, &self.writer),
             Stage::Turn(request) if choice_refresh => (&mut request.model, &self.choice),
-            Stage::Turn(_) | Stage::Translation(_) => return,
+            Stage::Turn(request) => (&mut request.model, &self.writer),
+            Stage::Translation(_) => return,
         };
         if !model.trim().is_empty() {
             *target = model.trim().to_owned();
