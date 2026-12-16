@@ -48,7 +48,25 @@ pub(crate) fn index(
             report.warn(format!("{name} 갤러리 등록 제외: {error}"));
         }
     }
-    for (index, item) in parsed.media.iter().enumerate() {
+    append(
+        &store,
+        &mut catalog,
+        character_id,
+        report,
+        parsed.media.iter().map(Ok),
+    )
+}
+
+pub fn append<T: std::borrow::Borrow<crate::media::ExtractedMedia>>(
+    store: &AssetStore,
+    catalog: &mut Catalog,
+    character_id: &str,
+    report: &mut ImportReport,
+    items: impl IntoIterator<Item = Result<T, String>>,
+) -> Result<(), String> {
+    for (index, item) in items.into_iter().enumerate() {
+        let item = item?;
+        let item = item.borrow();
         let role = item.kind.to_ascii_lowercase();
         let (kind, placement) = if item.mime.starts_with("video/") {
             (AssetKind::Video, Placement::Inline)
@@ -96,7 +114,7 @@ pub(crate) fn index(
             continue;
         }
         if let Err(error) = store.register(
-            &mut catalog,
+            catalog,
             NewAsset {
                 name: &item.name,
                 source: &source,
@@ -111,7 +129,7 @@ pub(crate) fn index(
         }
     }
     if !catalog.assets.is_empty() {
-        store.save(&catalog).map_err(|e| e.to_string())?;
+        store.save(catalog).map_err(|e| e.to_string())?;
         report.mapped.push(format!(
             "로컬 에셋 {}개 → assets/index.json",
             catalog.assets.len()

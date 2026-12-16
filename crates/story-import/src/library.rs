@@ -1,3 +1,4 @@
+pub use crate::index_media::append as append_media;
 use crate::{ImportOptions, ImportOutput, card, charx, report::ImportReport, scaffold};
 use std::path::Path;
 use story_persistence::checksum::hex_sha256;
@@ -19,7 +20,15 @@ pub fn import_bytes(root: &Path, filename: &str, bytes: &[u8]) -> Result<ImportO
         "charx" => charx::parse_charx(bytes)?,
         _ => return Err("PNG, JSON 또는 CHARX 카드를 선택해 주세요.".into()),
     };
-    let id = format!("card-{}", &hex_sha256(bytes)[..24]);
+    import_parsed(root, &parsed, bytes)
+}
+
+pub fn import_parsed(
+    root: &Path,
+    parsed: &card::ParsedCard,
+    identity: &[u8],
+) -> Result<ImportOutput, String> {
+    let id = format!("card-{}", &hex_sha256(identity)[..24]);
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let pack_dir = root.join(&id);
     if pack_dir.try_exists().map_err(|e| e.to_string())? {
@@ -30,7 +39,7 @@ pub fn import_bytes(root: &Path, filename: &str, bytes: &[u8]) -> Result<ImportO
     let mut report = ImportReport::new(&parsed.canonical.name, &parsed.spec_label);
     report.pack_dir = pack_dir.clone();
     scaffold::emit_named(
-        &parsed,
+        parsed,
         None,
         &staged,
         &ImportOptions::default(),
