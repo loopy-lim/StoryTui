@@ -20,7 +20,7 @@ pub(super) fn illustration(store: Store, hash: String, alt: String) -> impl Into
             if let Some(src) = source.get() {
                 frame = frame.child(
                     image(src)
-                        .object_fit(ResizeMode::Cover)
+                        .object_fit(ResizeMode::Contain)
                         .w_full()
                         .h(px(240.0)),
                 );
@@ -36,99 +36,195 @@ pub(super) fn illustration(store: Store, hash: String, alt: String) -> impl Into
 
 pub(super) fn dialog(store: Store, open: Signal<bool>) -> impl IntoElement {
     let selected = signal(None::<String>);
+    let page = signal(0usize);
+    let generating = signal(store.image_job.get_untracked().is_some());
     modal_page(
         "에셋 갤러리",
         "닫기",
         move || open.set(false),
         view()
             .gap_4()
-            .child((idiom() != nsh_core::platform::Idiom::Terminal).then(|| {
-                view().self_start().child(primary_button(
-                    "기기에서 추가…",
-                    move || store.asset_busy(),
-                    move || store.add_asset(),
-                ))
-            }))
-            .child(dynamic(move || {
-                let catalog = store.catalog();
-                let mut list = view().gap_3();
-                if let Err(message) = store.assets() {
-                    return list.child(
-                        text(message)
-                            .text_sm()
-                            .text_color(move || theme().destructive),
-                    );
-                }
-                if let Some(id) = selected.get()
-                    && let Some(asset) = catalog.assets.iter().find(|a| a.id == id)
-                {
-                    return list
-                        .child(
-                            view()
-                                .self_start()
-                                .child(ghost_button("목록으로", move || selected.set(None))),
-                        )
-                        .child(detail(store, asset.clone(), open));
-                }
-                if catalog.assets.is_empty() {
-                    list = list.child(
-                        card().child(
-                            text("이 팩에는 아직 에셋이 없어요.")
-                                .text_sm()
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                    );
-                }
-                for asset in &catalog.assets {
-                    let id = asset.id.clone();
-                    list = list.child(
-                        button()
-                            .on_press(move || selected.set(Some(id.clone())))
-                            .w_full()
-                            .min_h(px(48.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().card)
-                            .px_4()
-                            .py_3()
-                            .hover(|s| {
-                                s.border_color(move || theme().ring)
-                                    .bg(move || theme().accent.opacity(0.45))
-                            })
-                            .active(|s| {
-                                let s = s.opacity(0.84);
-                                if reduce_motion() {
-                                    s
-                                } else {
-                                    s.scale(CARD_PRESS_SCALE)
-                                }
-                            })
-                            .transition_transform()
-                            .duration(FAST)
-                            .focus_visible(|s| {
-                                s.outline(px(2.0))
-                                    .outline_offset(px(2.0))
-                                    .outline_color(move || theme().ring)
-                            })
-                            .child(
-                                text(format!("{} · {}", asset.name, asset.mime))
-                                    .text_sm()
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text("›")
-                                    .text_base()
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    );
-                }
-                list
-            })),
+            .child(crate::ui::segmented_tabs(
+                vec![(false, "보관함"), (true, "이미지 생성")],
+                move || generating.get(),
+                move |value| generating.set(value),
+            ))
+            .child(when(
+                move || generating.get(),
+                move || generator(store, open),
+            ))
+            .child(when(
+                move || !generating.get(),
+                move || {
+                    view()
+                        .gap_4()
+                        .child((idiom() != nsh_core::platform::Idiom::Terminal).then(|| {
+                            view().self_start().child(primary_button(
+                                "기기에서 추가…",
+                                move || store.asset_busy(),
+                                move || store.add_asset(),
+                            ))
+                        }))
+                        .child(dynamic(move || {
+                            let catalog = store.catalog();
+                            let mut list = view().gap_3();
+                            if let Err(message) = store.assets() {
+                                return list.child(
+                                    text(message)
+                                        .text_sm()
+                                        .text_color(move || theme().destructive),
+                                );
+                            }
+                            if let Some(id) = selected.get()
+                                && let Some(asset) = catalog.assets.iter().find(|a| a.id == id)
+                            {
+                                return list
+                                    .child(
+                                        view()
+                                            .self_start()
+                                            .child(ghost_button("목록으로", move || {
+                                                selected.set(None)
+                                            })),
+                                    )
+                                    .child(detail(store, asset.clone(), open));
+                            }
+                            if catalog.assets.is_empty() {
+                                list = list.child(
+                                    card().child(
+                                        text("이 팩에는 아직 에셋이 없어요.")
+                                            .text_sm()
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                                );
+                            }
+                            let mut pages = catalog.assets.chunks(8);
+                            let count = pages.len();
+                            let current = page.get().min(count.saturating_sub(1));
+                            if count > 1 {
+                                list = list.child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child((current > 0).then(|| {
+                                            ghost_button("이전", move || page.set(current - 1))
+                                        }))
+                                        .child(
+                                            text(format!("{} / {count}", current + 1))
+                                                .text_sm()
+                                                .text_color(move || theme().foreground),
+                                        )
+                                        .child((current + 1 < count).then(|| {
+                                            ghost_button("다음", move || page.set(current + 1))
+                                        })),
+                                );
+                            }
+                            for asset in pages.nth(current).unwrap_or_default() {
+                                let id = asset.id.clone();
+                                list = list.child(
+                                    button()
+                                        .on_press(move || selected.set(Some(id.clone())))
+                                        .w_full()
+                                        .min_h(px(48.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded_xl()
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .bg(move || theme().card)
+                                        .px_4()
+                                        .py_3()
+                                        .hover(|s| {
+                                            s.border_color(move || theme().ring)
+                                                .bg(move || theme().accent.opacity(0.45))
+                                        })
+                                        .active(|s| {
+                                            let s = s.opacity(0.84);
+                                            if reduce_motion() {
+                                                s
+                                            } else {
+                                                s.scale(CARD_PRESS_SCALE)
+                                            }
+                                        })
+                                        .transition_transform()
+                                        .duration(FAST)
+                                        .focus_visible(|s| {
+                                            s.outline(px(2.0))
+                                                .outline_offset(px(2.0))
+                                                .outline_color(move || theme().ring)
+                                        })
+                                        .gap_3()
+                                        .child(asset.mime.starts_with("image/").then(|| {
+                                            let source =
+                                                store.thumbnail(asset.content_hash.clone());
+                                            view()
+                                                .w(px(64.0))
+                                                .h(px(64.0))
+                                                .rounded_lg()
+                                                .overflow_hidden()
+                                                .bg(move || theme().muted)
+                                                .child(dynamic(move || {
+                                                    source.get().map(|src| {
+                                                        image(src)
+                                                            .object_fit(ResizeMode::Cover)
+                                                            .w_full()
+                                                            .h_full()
+                                                    })
+                                                }))
+                                        }))
+                                        .child(
+                                            text(format!("{} · {}", asset.name, asset.mime))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .text_color(move || theme().foreground),
+                                        )
+                                        .child(
+                                            text("›")
+                                                .text_base()
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                );
+                            }
+                            list
+                        }))
+                },
+            )),
     )
+}
+
+fn generator(store: Store, open: Signal<bool>) -> impl IntoElement {
+    let configure = signal(store.settings().images.base_url.trim().is_empty());
+    view().gap_3()
+        .child(ghost_button(move || if configure.get() { "생성 설정 접기" } else { "이미지 생성 설정" }, move || configure.update(|v| *v = !*v)))
+        .child(when(move || configure.get(), move || crate::pages::settings::image_settings(store)))
+        .child(field("프롬프트", Some("장면을 직접 쓰거나 최근 본문을 가져와 편집하세요."), textarea("그릴 장면을 입력하세요", move || store.image_prompt.get(), move |v| store.image_prompt.set(v.into()))))
+        .child(view().flex_row().flex_wrap().gap_2()
+            .child(ghost_button("최근 본문 가져오기", move || {
+                if let Some(entry) = store.history().last() {
+                    store.image_prompt.set(entry.narration.chars().take(4000).collect());
+                }
+            }))
+            .child(ghost_button("비우기", move || store.image_prompt.set(String::new()))))
+        .child(text(move || {
+            let s = store.settings().images;
+            if s.base_url.trim().is_empty() { return "이미지 서버를 설정하세요. 이야기 서버와 별개입니다.".to_owned(); }
+            format!("{} · {} · {}\n생성을 누르면 프롬프트와 스타일 설정이 이 서버로 전송되며 요금이 발생할 수 있어요.", s.base_url, if s.model.trim().is_empty() { "현재 체크포인트" } else { &s.model }, s.size)
+        }).text_xs().text_color(move || theme().muted_foreground))
+        .child(primary_button(move || if store.generated_id.get().is_some() { "새 이미지 생성" } else { "이미지 1장 생성" },
+            move || store.asset_busy() || store.image_prompt.get().trim().is_empty() || store.settings().images.base_url.trim().is_empty(),
+            move || store.generate_image()))
+        .child(when(move || store.image_job.get().is_some(), move || ghost_button("생성 취소", move || store.cancel_image())))
+        .child(text(move || store.image_status.get()).text_sm().text_color(move || theme().foreground))
+        .child(dynamic(move || {
+            let mut result = view().gap_3();
+            if let Some(id) = store.generated_id.get() && let Some(asset) = store.catalog().assets.iter().find(|a| a.id == id) {
+                result = result.child(illustration(store, asset.content_hash.clone(), asset.alt().into()))
+                    .child(placement(store, asset.clone(), open));
+            }
+            result
+        }))
 }
 
 fn sound_preview(store: Store, hash: String) -> impl IntoElement {

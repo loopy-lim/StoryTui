@@ -17,7 +17,7 @@ fn desktop_header_settings_disclosure_and_switch_work_in_dark_reduced_motion() {
     story_nsh::set_root_override(root.path().to_path_buf());
 
     let environment = Environment {
-        os: Os::Web,
+        os: Os::Linux,
         idiom: Idiom::Desktop,
         color_scheme: ColorScheme::Dark,
         reduce_motion: true,
@@ -32,6 +32,7 @@ fn desktop_header_settings_disclosure_and_switch_work_in_dark_reduced_motion() {
 
     // Library header shows exactly one settings button on desktop.
     app.wait_for("비가 그친 뒤").expect("starter pack loads");
+    assert_eq!(app.window_ids().unwrap(), ["main"]);
     assert_eq!(app.screen().count("설정…").unwrap(), 1);
 
     // Settings: clean 3 sections, hardware keyboard switch persists,
@@ -53,6 +54,10 @@ fn desktop_header_settings_disclosure_and_switch_work_in_dark_reduced_motion() {
     assert!(!app.screen().shows("감독"));
     app.press("열기").expect("expand role models");
     app.wait_for("감독").expect("role model fields expand");
+    app.scroll("id:settings-scroll", px(5000.0)).unwrap();
+    app.press("자동 배치").unwrap();
+    app.press("직접 배치만").unwrap();
+    app.scroll("id:settings-scroll", px(-5000.0)).unwrap();
     app.press("접기").expect("collapse role models");
     app.wait_for_gone("감독", Duration::from_secs(2))
         .expect("role model fields collapse");
@@ -64,6 +69,7 @@ fn desktop_header_settings_disclosure_and_switch_work_in_dark_reduced_motion() {
         .expect("return to builtin mode");
     let saved =
         std::fs::read_to_string(root.path().join("settings.json")).expect("settings persisted");
+    assert!(saved.contains("\"manual_images\": true"));
     assert!(
         saved.contains("\"hardware_keyboard\": true"),
         "switch state persisted: {saved}"

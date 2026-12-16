@@ -26,6 +26,9 @@ pub(crate) fn story_page() -> NavPage {
     let draft = store.draft;
     let editing = store.editing;
     let browsing = signal(false);
+    let reading = element_ref();
+    let following = signal(store.history_len() > 1);
+    let previous_scroll = stored(None::<(Points, Points)>);
     let journal = signal(false);
     let dialog = signal(None::<SaveLoadMode>);
 
@@ -33,6 +36,8 @@ pub(crate) fn story_page() -> NavPage {
         let text = draft.get_untracked();
         if !store.writing_blocked() && !text.trim().is_empty() {
             dismiss_keyboard();
+            following.set(true);
+            reading.scroll_to_end(false);
             store.submit_free_text(&text);
             draft.set(String::new());
         }
@@ -60,7 +65,7 @@ pub(crate) fn story_page() -> NavPage {
             // composer below the screen. With a hardware keyboard the reading
             // column keeps its plain bottom padding instead.
             let hardware_keyboard = store.settings().hardware_keyboard;
-            let column = view().flex_1();
+            let column = view().flex_1().min_h(px(0.0));
             let column = if hardware_keyboard {
                 column
             } else {
@@ -69,6 +74,19 @@ pub(crate) fn story_page() -> NavPage {
             column
                 .child(
                     scroll()
+                        .test_id("reading-scroll")
+                        .element_ref(&reading)
+                        .on_scroll(move |event: &ScrollEvent| {
+                            let bottom = event.content_size.height - event.size.height;
+                            let offset = event.offset.y;
+                            let previous =
+                                previous_scroll.with(|last| last.replace((offset, bottom)));
+                            if offset + px(24.0) >= bottom {
+                                following.set(true);
+                            } else if previous.is_some_and(|(y, end)| end == bottom && offset < y) {
+                                following.set(false);
+                            }
+                        })
                         .flex_1()
                         // Flex items default to `min-height: auto`, so without
                         // this the reading column's content height would push
@@ -78,6 +96,12 @@ pub(crate) fn story_page() -> NavPage {
                         .keyboard_taps(KeyboardTaps::Handled)
                         .child(
                             view()
+                                .flex_shrink_0()
+                                .on_layout(move |_: &Bounds<Points>| {
+                                    if following.get_untracked() {
+                                        reading.scroll_to_end(false);
+                                    }
+                                })
                                 .p_4()
                                 .pb_safe_area_plus(px(24.0))
                                 .gap_6()
@@ -210,8 +234,19 @@ pub(crate) fn story_page() -> NavPage {
                                             )
                                     },
                                 ))
-                                .child(choices_section(store)),
+                                .child(choices_section(store, following)),
                         ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_center()
+                        .gap_2()
+                        .child(ghost_button("이미지", move || browsing.set(true)))
+                        .child(ghost_button("맨 아래로 ↓", move || {
+                            following.set(true);
+                            reading.scroll_to_end(false);
+                        })),
                 )
                 .child(composer(store, draft, send))
         }))
@@ -465,7 +500,7 @@ fn history_blocks(store: Store) -> impl IntoElement {
 }
 
 /// The choices offered this turn: a numbered list, risk badge at the edge.
-fn choices_section(store: Store) -> impl IntoElement {
+fn choices_section(store: Store, following: Signal<bool>) -> impl IntoElement {
     view().gap_3().child(when(
         move || {
             !store.busy()
@@ -483,7 +518,10 @@ fn choices_section(store: Store) -> impl IntoElement {
                     let number = index.get_untracked() + 1;
                     let risk = choice_now.risk;
                     button()
-                        .on_press(move || store.submit_choice(id.clone()))
+                        .on_press(move || {
+                            following.set(true);
+                            store.submit_choice(id.clone());
+                        })
                         .flex_row()
                         .items_center()
                         .gap_3()

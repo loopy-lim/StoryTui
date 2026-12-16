@@ -1,5 +1,9 @@
 //! The settings page: simple defaults up front, advanced per-role overrides tucked away.
 
+mod models;
+pub(crate) use models::image_settings;
+use models::{api_key, profiles};
+
 use nsh_base::{nav_page, theme};
 use nsh_core::prelude::*;
 
@@ -14,9 +18,10 @@ use crate::ui::{
 /// The settings page. Changes apply immediately and persist to disk.
 pub(crate) fn settings_page() -> NavPage {
     let store = Store::from_context();
+    let images_open = signal(false);
     nav_page().title("설정").header(page_header("설정")).child(
-        scroll().flex_1().min_h(px(0.0)).child(
-            view()
+        scroll().test_id("settings-scroll").flex_1().min_h(px(0.0)).child(
+            view().flex_shrink_0()
                 .p_4()
                 .pb_safe_area_plus(px(24.0))
                 .gap_6()
@@ -26,6 +31,7 @@ pub(crate) fn settings_page() -> NavPage {
                 .child(
                     view()
                         .gap_3()
+                        .child(profiles(store))
                         .child(section_title("이야기 엔진"))
                         .child(
                             card()
@@ -58,6 +64,10 @@ pub(crate) fn settings_page() -> NavPage {
                             },
                         )),
                 )
+                .child(card().gap_3().child(ghost_button(
+                    move || if images_open.get() { "이미지 생성 설정 접기" } else { "이미지 생성 설정" },
+                    move || images_open.update(|open| *open = !*open),
+                )).child(when(move || images_open.get(), move || image_settings(store))))
                 .child(
                     view()
                         .gap_3()
@@ -81,6 +91,15 @@ pub(crate) fn settings_page() -> NavPage {
                                             store.apply_settings(settings);
                                         },
                                     ),
+                                ))
+                                .child(separator())
+                                .child(select_setting(
+                                    store,
+                                    "이미지 · 본문 삽화",
+                                    Some("자동은 이야기 에셋에서 새 턴에 어울리는 이미지를 골라요. 직접 넣을 때는 본문 아래의 이미지 버튼을 누르세요."),
+                                    vec![("auto", "자동 배치"), ("manual", "직접 배치만")],
+                                    |s| if s.manual_images { "manual" } else { "auto" }.into(),
+                                    |s, value| s.manual_images = value == "manual",
                                 ))
                                 .child(separator())
                                 .child(select_setting(
@@ -218,21 +237,96 @@ fn server_fields(store: Store) -> impl IntoElement {
 
     view()
         .gap_4()
-        .child(text_setting(
+        .child(endpoint_setting(
             store,
             "서버 주소",
             "http://127.0.0.1:8080",
             |settings| settings.base_url.clone(),
             |settings, url| settings.base_url = url,
         ))
+        .child(api_key(store, "주 서버 API 키", |s| &mut s.main_key))
         .child(text_setting(
             store,
-            "모델",
+            "주 모델 · 본문 집필",
             "서버의 기본 모델 ID",
             |settings| settings.model.clone(),
             |settings, model| settings.model = model,
         ))
+        .child(separator())
+        .child(endpoint_setting(
+            store,
+            "보조 서버 주소",
+            "비우면 주 서버와 키 사용",
+            |s| s.auxiliary_url.clone(),
+            |s, value| s.auxiliary_url = value,
+        ))
+        .child(when(
+            move || !store.settings().auxiliary_url.trim().is_empty(),
+            move || api_key(store, "보조 서버 API 키", |s| &mut s.auxiliary_key),
+        ))
+        .child(text_setting(
+            store,
+            "보조 모델 · 감독, 선택지 재생성, 번역",
+            "비우면 주 모델 사용",
+            |s| s.auxiliary_model.clone(),
+            |s, model| s.auxiliary_model = model,
+        ))
         .child(server_diagnostics(store))
+        .child(separator())
+        .child(select_setting(
+            store,
+            "응답 표시",
+            None,
+            vec![("stream", "실시간 스트리밍"), ("complete", "완성 후 표시")],
+            |s| {
+                if s.sampling.stream {
+                    "stream"
+                } else {
+                    "complete"
+                }
+                .into()
+            },
+            |s, v| s.sampling.stream = v == "stream",
+        ))
+        .child(select_setting(
+            store,
+            "최대 출력 토큰",
+            None,
+            vec![
+                ("512", "512"),
+                ("1024", "1024"),
+                ("1800", "1800"),
+                ("2048", "2048"),
+                ("4096", "4096"),
+                ("8192", "8192"),
+                ("16384", "16384"),
+            ],
+            |s| s.sampling.max_tokens.to_string(),
+            |s, v| {
+                if let Ok(value) = v.parse() {
+                    s.sampling.max_tokens = value
+                }
+            },
+        ))
+        .child(select_setting(
+            store,
+            "Top P",
+            Some("낮을수록 확률이 높은 표현에 집중해요."),
+            vec![
+                ("0.5", "0.5"),
+                ("0.8", "0.8"),
+                ("0.9", "0.9"),
+                ("0.92", "0.92"),
+                ("0.95", "0.95"),
+                ("1", "1.0"),
+            ],
+            |s| s.sampling.top_p.to_string(),
+            |s, v| {
+                if let Ok(value) = v.parse() {
+                    s.sampling.top_p = value
+                }
+            },
+        ))
         .child(separator())
         .child(
             view()
@@ -252,7 +346,7 @@ fn server_fields(store: Store) -> impl IntoElement {
                                 .text_color(move || theme().foreground),
                         )
                         .child(
-                            text("비워 두면 위 기본 모델을 사용해요.")
+                            text("직접 입력한 역할별 ID가 주·보조 모델보다 우선해요.")
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground),
                         ),
@@ -270,28 +364,28 @@ fn server_fields(store: Store) -> impl IntoElement {
                     .child(text_setting(
                         store,
                         "감독",
-                        "기본 모델로 계획",
+                        "보조 모델로 계획",
                         |s| s.models.director.clone(),
                         |s, model| s.models.director = model,
                     ))
                     .child(text_setting(
                         store,
                         "집필",
-                        "기본 모델로 집필",
+                        "주 모델로 집필",
                         |s| s.models.writer.clone(),
                         |s, model| s.models.writer = model,
                     ))
                     .child(text_setting(
                         store,
                         "선택지 재생성",
-                        "기본 모델로 선택지 생성",
+                        "보조 모델로 선택지 생성",
                         |s| s.models.choice.clone(),
                         |s, model| s.models.choice = model,
                     ))
                     .child(text_setting(
                         store,
                         "번역",
-                        "기본 모델로 번역",
+                        "보조 모델로 번역",
                         |s| s.models.translator.clone(),
                         |s, model| s.models.translator = model,
                     ))
@@ -302,16 +396,34 @@ fn server_fields(store: Store) -> impl IntoElement {
 fn server_diagnostics(store: Store) -> impl IntoElement {
     use story_model::ProviderHealth;
     let busy = signal(false);
+    let auxiliary = signal(false);
     let report = signal(None::<(String, Tone, String, Vec<String>)>);
+    let config = move || {
+        let settings = store.settings();
+        if auxiliary.get() {
+            crate::settings::auxiliary_config(&settings)
+        } else {
+            crate::settings::provider_config(&settings)
+        }
+    };
 
     view()
         .gap_3()
+        .child(segmented_tabs(
+            vec![(false, "주 모델 선택"), (true, "보조 모델 선택")],
+            move || auxiliary.get(),
+            move |value| {
+                if !store.settings().auxiliary_url.trim().is_empty() {
+                    report.set(None);
+                }
+                auxiliary.set(value);
+            },
+        ))
         .child(view().self_start().child(primary_button(
             "연결 확인·모델 목록",
             move || busy.get(),
             move || {
-                let settings = store.settings();
-                let config = crate::settings::provider_config(&settings);
+                let config = config();
                 let endpoint = config.base_url.clone();
                 let provider = crate::settings::build_provider(&config);
                 busy.set(true);
@@ -343,7 +455,7 @@ fn server_diagnostics(store: Store) -> impl IntoElement {
                                         && id.len() <= 256
                                         && !id.chars().any(char::is_control)
                                 })
-                                .take(40)
+                                .take(4096)
                                 .collect();
                             (tone, message, models)
                         }
@@ -359,7 +471,7 @@ fn server_diagnostics(store: Store) -> impl IntoElement {
                 return list.child(spinner_row(|| "서버 확인 중…"));
             }
             if let Some((endpoint, tone, message, models)) = report.get()
-                && endpoint == crate::settings::provider_config(&store.settings()).base_url
+                && endpoint == config().base_url
             {
                 list = list.child(status_badge(message, tone));
                 if models.is_empty() {
@@ -369,30 +481,102 @@ fn server_diagnostics(store: Store) -> impl IntoElement {
                             .text_color(move || theme().muted_foreground),
                     );
                 }
-                list = list.child(
-                    text("기본 모델 선택")
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().muted_foreground),
-                );
-                let mut chips = view().flex_row().flex_wrap().gap_2();
-                for id in models {
-                    let selected_id = id.clone();
-                    let click_id = id.clone();
-                    chips = chips.child(choice_chip(
-                        id,
-                        move || store.settings().model == selected_id,
-                        move || {
-                            let mut settings = store.settings();
-                            settings.model = click_id.clone();
-                            store.apply_settings(settings);
-                        },
-                    ));
-                }
-                list = list.child(chips);
+                list = list.child(model_picker(store, models, move |s| {
+                    if auxiliary.get() {
+                        &mut s.auxiliary_model
+                    } else {
+                        &mut s.model
+                    }
+                }));
             }
             list
         }))
+}
+
+fn model_picker(
+    store: Store,
+    models: Vec<String>,
+    target: impl Fn(&mut Settings) -> &mut String + Copy + 'static,
+) -> impl IntoElement {
+    let query = signal(String::new());
+    let limit = signal(20usize);
+    view()
+        .gap_2()
+        .child(text_input(
+            "모델 ID 검색",
+            move || query.get(),
+            move |value| {
+                query.set(value.to_string());
+                limit.set(20);
+            },
+        ))
+        .child(dynamic(move || {
+            let filter = query.get().trim().to_lowercase();
+            let mut hits = models
+                .iter()
+                .filter(|id| id.to_lowercase().contains(&filter));
+            let mut chips = view().flex_row().flex_wrap().gap_2();
+            if hits.clone().next().is_none() {
+                return chips.child(
+                    text("일치하는 모델이 없어요.")
+                        .text_sm()
+                        .text_color(move || theme().muted_foreground),
+                );
+            }
+            for id in hits.by_ref().take(limit.get()).cloned() {
+                let selected_id = id.clone();
+                let click_id = id.clone();
+                chips = chips.child(choice_chip(
+                    id,
+                    move || *target(&mut store.settings()) == selected_id,
+                    move || {
+                        let mut settings = store.settings();
+                        *target(&mut settings) = click_id.clone();
+                        store.apply_settings(settings);
+                    },
+                ));
+            }
+            if hits.next().is_some() {
+                chips = chips.child(ghost_button("모델 더 보기", move || {
+                    limit.update(|n| *n += 20)
+                }));
+            }
+            chips
+        }))
+}
+
+fn endpoint_setting(
+    store: Store,
+    label: &'static str,
+    placeholder: &'static str,
+    get: fn(&Settings) -> String,
+    set: fn(&mut Settings, String),
+) -> impl IntoElement {
+    let invalid = signal(false);
+    view()
+        .gap_1()
+        .child(text_setting(
+            store,
+            label,
+            placeholder,
+            get,
+            move |s, value| {
+                let value = value.trim();
+                let rejected = !value.is_empty() && !crate::settings::valid_endpoint(value);
+                invalid.set(rejected);
+                if !rejected {
+                    set(s, value.to_owned());
+                }
+            },
+        ))
+        .child(when(
+            move || invalid.get(),
+            || {
+                text("주소를 바꾸지 않았어요. 인증 정보와 쿼리가 없는 HTTP(S) 주소를 입력하세요.")
+                    .text_xs()
+                    .text_color(move || theme().destructive)
+            },
+        ))
 }
 
 /// A labeled single-line text field bound to a settings field. Applies on submit or blur.

@@ -60,6 +60,30 @@ fn library_open_play_save_load_and_settings() {
     app.wait_for("➤ 창가 자리로 걸어가 앉는다")
         .expect("the player's action is echoed before the narration");
 
+    app.settle();
+    let top = |app: &Headless, label: &str| {
+        let id = app.screen().id(label).unwrap();
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == id)
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let choices = top(&app, "선택지");
+    assert!(choices < top(&app, "보내기"));
+    app.scroll("id:reading-scroll", nsh_core::prelude::px(-200.0))
+        .unwrap();
+    assert!(top(&app, "선택지") > choices);
+    app.press("맨 아래로 ↓").unwrap();
+    app.settle();
+    assert_eq!(top(&app, "선택지"), choices);
+    app.press("이미지").unwrap();
+    app.wait_for("에셋 갤러리").unwrap();
+    app.press("닫기").unwrap();
+
     // Save to the first slot.
     app.press("label:이야기 메뉴")
         .expect("open the session menu");

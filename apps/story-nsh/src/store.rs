@@ -20,6 +20,7 @@ use story_provider::LlmProvider;
 use story_runtime::Stage;
 
 mod gallery;
+mod transfers;
 use story_runtime::automation::{AUTO_RETRY_DELAY, TurnAutomation};
 use story_runtime::saves::{self, SaveQueue};
 use tokio_util::sync::CancellationToken;
@@ -50,6 +51,8 @@ pub struct Session {
     pub engine: EngineState,
     /// The LLM provider (built-in offline or OpenAI-compatible server).
     pub provider: Arc<dyn LlmProvider>,
+    auxiliary: Option<Arc<dyn LlmProvider>>,
+    last_auxiliary: bool,
     /// Save slots.
     pub saves: SaveStore,
     /// Cancellation token of the in-flight generation, if any.
@@ -57,9 +60,22 @@ pub struct Session {
     pipeline: settings::Pipeline,
     models: story_runtime::StageModels,
     stream: bool,
+    temperature: f32,
+    top_p: f32,
     automation: TurnAutomation,
     assets: Result<AssetStore, String>,
     thumbnails: gallery::ThumbnailCache,
+}
+
+impl Session {
+    fn active_provider(&self) -> Arc<dyn LlmProvider> {
+        if self.last_auxiliary
+            && let Some(provider) = &self.auxiliary
+        {
+            return provider.clone();
+        }
+        self.provider.clone()
+    }
 }
 
 /// The app store: a `Copy` handle provided as context by the root.
@@ -74,9 +90,14 @@ pub struct Store {
     /// True while a pack is being opened.
     opening: Signal<bool>,
     pub greetings: Signal<Vec<String>>,
+    pub transfer: transfers::Transfers,
     greeting_reply: Stored<Option<tokio::sync::oneshot::Sender<Option<usize>>>>,
     catalog: Signal<Arc<Catalog>>,
     asset_busy: Signal<bool>,
+    pub image_status: Signal<String>,
+    pub generated_id: Signal<Option<String>>,
+    pub image_prompt: Signal<String>,
+    pub image_job: Signal<Option<CancellationToken>>,
     /// The engine's published view while a session runs.
     view: Signal<Option<story_model::AppViewModel>>,
     /// The reading scroll's narration blocks.
@@ -105,9 +126,14 @@ impl Store {
             loading_packs: signal(true),
             opening: signal(false),
             greetings: signal(Vec::new()),
+            transfer: transfers::Transfers::new(),
             greeting_reply: stored(None),
             catalog: signal(Arc::new(Catalog::default())),
             asset_busy: signal(false),
+            image_status: signal(String::new()),
+            generated_id: signal(None),
+            image_prompt: signal(String::new()),
+            image_job: signal(None),
             view: signal(None),
             history: signal(Vec::new()),
             preview: signal(String::new()),
@@ -293,6 +319,7 @@ impl Store {
         let settings = self.settings.get_untracked();
         let config = settings::provider_config(&settings);
         let provider = settings::build_provider(&config)?;
+        let auxiliary = settings::build_auxiliary(&settings)?;
         let pipeline = settings.active_pipeline();
         let start_new = matches!(restored, Ok(None));
         let mut engine = match restored {
@@ -324,6 +351,8 @@ impl Store {
                 pipeline,
                 models: settings.active_models(),
                 stream: config.stream_turns,
+                temperature: config.temperature,
+                top_p: config.top_p,
                 automation: TurnAutomation::default(),
                 thumbnails: gallery::ThumbnailCache::default(),
                 assets: assets.map(|(store, catalog)| {
@@ -332,15 +361,18 @@ impl Store {
                 }),
                 pack,
                 provider,
+                auxiliary,
+                last_auxiliary: false,
                 saves,
                 cancel: None,
             });
         });
+        if !start_new {
+            self.refresh_view_from_engine();
+        }
         nav::push(Route::Story);
         if start_new {
             self.dispatch(EngineCommand::StartNewGame);
-        } else {
-            self.refresh_view_from_engine();
         }
         Ok(())
     }
@@ -505,14 +537,25 @@ impl Store {
     }
 
     /// Change settings, persist them, and apply them to an idle session.
-    pub fn apply_settings(&self, next: Settings) {
+    pub fn apply_settings(&self, mut next: Settings) {
+        let previous = self.settings.get_untracked();
+        if previous.base_url != next.base_url {
+            next.main_key = Default::default();
+        }
+        if previous.auxiliary_url != next.auxiliary_url {
+            next.auxiliary_key = Default::default();
+        }
+        if previous.images.base_url != next.images.base_url {
+            next.image_key = Default::default();
+        }
         let config = settings::provider_config(&next);
+        let saved = next.clone();
         let pipeline = next.active_pipeline();
         let models = next.active_models();
-        self.settings.set(next.clone());
+        self.settings.set(saved.clone());
         let persist = self
             .io
-            .with(|queue| queue.submit(move || settings::save(&next)));
+            .with(|queue| queue.submit(move || settings::save(&saved)));
         self.spawn_session(async move {
             if let Err(message) = persist.await {
                 tracing::warn!(%message, "settings save failed");
@@ -523,12 +566,16 @@ impl Store {
             if session.engine.pending.is_some() {
                 return None; // busy: new settings apply to the next session
             }
-            Some(settings::build_provider(&config).map(|provider| {
+            Some(settings::build_provider(&config).and_then(|provider| {
+                session.auxiliary = settings::build_auxiliary(&next)?;
                 session.provider = provider;
                 session.pipeline = pipeline;
                 session.models = models;
                 session.stream = config.stream_turns;
+                session.temperature = config.temperature;
+                session.top_p = config.top_p;
                 pipeline.configure(&mut session.engine);
+                Ok(())
             }))
         });
         match rebuild {
@@ -620,6 +667,13 @@ impl Store {
     pub fn leave_session(&self) {
         self.catalog.set(Arc::new(Catalog::default()));
         self.asset_busy.set(false);
+        if let Some(token) = self.image_job.get_untracked() {
+            token.cancel();
+        }
+        self.image_job.set(None);
+        self.image_status.set(String::new());
+        self.generated_id.set(None);
+        self.image_prompt.set(String::new());
         self.session.with(|slot| {
             if let Some(session) = slot.as_mut()
                 && let Some(token) = session.cancel.take()
@@ -792,6 +846,7 @@ impl Store {
             match reduce(&session.engine, cmd, &session.pack) {
                 Ok(mut transition) => {
                     if accepting
+                        && !self.settings.get_untracked().manual_images
                         && transition.state.game.history.len() > session.engine.game.history.len()
                         && let Some(entry) = transition.state.game.history.last()
                         && entry.media.is_none()
@@ -929,7 +984,7 @@ impl Store {
                 store.session.with(|slot| {
                     let s = slot.as_ref()?;
                     (s.engine.retry_pending.as_ref()?.generation_id == generation_id)
-                        .then(|| s.provider.clone())
+                        .then(|| s.active_provider())
                 })
             };
             loop {
@@ -969,13 +1024,26 @@ impl Store {
             if pending.generation_id != generation_id {
                 return None;
             }
+            session.last_auxiliary = matches!(stage, Stage::Director(_) | Stage::Translation(_))
+                || (pending.choice_refresh && matches!(stage, Stage::Turn(_)));
             session.models.apply(&mut stage, pending.choice_refresh);
+            match &mut stage {
+                Stage::Director(request) => {
+                    request.temperature = session.temperature;
+                    request.top_p = session.top_p;
+                }
+                Stage::Writer(request) => {
+                    request.temperature = session.temperature;
+                    request.top_p = session.top_p;
+                }
+                Stage::Turn(_) | Stage::Translation(_) => {}
+            }
             if let Some(previous) = session.cancel.replace(token.clone()) {
                 previous.cancel();
             }
             let hidden_draft = matches!(stage, Stage::Turn(_))
                 && session.pipeline == settings::Pipeline::Translate;
-            Some((session.provider.clone(), session.stream && !hidden_draft))
+            Some((session.active_provider(), session.stream && !hidden_draft))
         });
         let Some((provider, stream)) = started else {
             return;
@@ -997,7 +1065,7 @@ impl Store {
                 .await
             });
             let result = story_runtime::pump_writer_events(events, task, |text| {
-                if !token.is_cancelled() {
+                if stream && !token.is_cancelled() {
                     store.preview.update(|draft| draft.push_str(&text));
                 }
             })

@@ -41,6 +41,72 @@ impl Pipeline {
     }
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub struct ApiKey(pub String);
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sampling {
+    pub top_p: f32,
+    pub max_tokens: u32,
+    pub stream: bool,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        let config = ProviderConfig::default();
+        Self {
+            top_p: config.top_p,
+            max_tokens: config.max_tokens,
+            stream: config.stream_turns,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelProfile {
+    pub name: String,
+    mode: String,
+    base_url: String,
+    model: String,
+    auxiliary_url: String,
+    auxiliary_model: String,
+    models: story_runtime::StageModels,
+    pipeline: Pipeline,
+    temperature: f32,
+    sampling: Sampling,
+    images: crate::images::ImageSettings,
+}
+
+pub fn valid_endpoint(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+pub fn permits_api_key(endpoint: &str) -> bool {
+    url::Url::parse(endpoint).is_ok_and(|url| {
+        url.scheme() == "https"
+            || match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(url::Host::Domain(name)) => name == "localhost",
+                None => false,
+            }
+    })
+}
+
 /// Provider selection plus the sampling preset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -56,10 +122,28 @@ pub struct Settings {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub auxiliary_model: String,
+    #[serde(default)]
+    pub auxiliary_url: String,
+    #[serde(default)]
+    pub images: crate::images::ImageSettings,
+    #[serde(default)]
+    pub profiles: Vec<ModelProfile>,
+    #[serde(skip)]
+    pub main_key: ApiKey,
+    #[serde(skip)]
+    pub auxiliary_key: ApiKey,
+    #[serde(skip)]
+    pub image_key: ApiKey,
+    #[serde(default)]
+    pub manual_images: bool,
+    #[serde(default)]
     pub models: story_runtime::StageModels,
     /// Sampling temperature (see [`TEMPERATURE_PRESETS`]).
     #[serde(default = "default_temperature")]
     pub temperature: f32,
+    #[serde(default)]
+    pub sampling: Sampling,
     /// A hardware keyboard is attached: Android then never raises the IME,
     /// so the app must not pad for (or dismiss) a software keyboard.
     #[serde(default)]
@@ -78,9 +162,86 @@ pub enum ReadingMode {
 }
 
 impl Settings {
+    pub fn validate_transfer(&self) -> Result<(), &'static str> {
+        let mut current = self.clone();
+        if self.profiles.len() > 32 {
+            return Err("모델 프리셋이 32개를 초과했어요.");
+        }
+        for profile in std::iter::once(None).chain(self.profiles.iter().map(Some)) {
+            if let Some(profile) = profile {
+                current.load_profile(profile);
+            }
+            if !matches!(current.mode.as_str(), "builtin" | "server")
+                || [
+                    &current.base_url,
+                    &current.auxiliary_url,
+                    &current.images.base_url,
+                ]
+                .into_iter()
+                .any(|url| !url.is_empty() && !valid_endpoint(url))
+                || !(0.0..=2.0).contains(&current.temperature)
+                || !(0.0..=1.0).contains(&current.sampling.top_p)
+                || !(1..=131072).contains(&current.sampling.max_tokens)
+            {
+                return Err("복원할 서버 주소 또는 샘플링 설정을 확인하세요.");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_profile(&mut self, name: &str) -> Result<(), &'static str> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 60 {
+            return Err("프리셋 이름을 1~60자로 입력하세요.");
+        }
+        if self.profiles.iter().any(|p| p.name == name) {
+            return Err("같은 이름이 있어요. 다른 이름을 입력하세요.");
+        }
+        if self.profiles.len() >= 32 {
+            return Err("프리셋은 32개까지 저장할 수 있어요.");
+        }
+        self.profiles.push(ModelProfile {
+            name: name.into(),
+            mode: self.mode.clone(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            auxiliary_url: self.auxiliary_url.clone(),
+            auxiliary_model: self.auxiliary_model.clone(),
+            models: self.models.clone(),
+            pipeline: self.pipeline,
+            temperature: self.temperature,
+            sampling: self.sampling,
+            images: self.images.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn load_profile(&mut self, profile: &ModelProfile) {
+        self.mode = profile.mode.clone();
+        self.base_url = profile.base_url.clone();
+        self.model = profile.model.clone();
+        self.auxiliary_url = profile.auxiliary_url.clone();
+        self.auxiliary_model = profile.auxiliary_model.clone();
+        self.models = profile.models.clone();
+        self.pipeline = profile.pipeline;
+        self.temperature = profile.temperature;
+        self.sampling = profile.sampling;
+        self.images = profile.images.clone();
+    }
+
     pub fn active_models(&self) -> story_runtime::StageModels {
         if self.mode == "server" {
-            self.models.clone()
+            let mut models = self.models.clone();
+            for role in [
+                &mut models.director,
+                &mut models.choice,
+                &mut models.translator,
+            ] {
+                if role.trim().is_empty() {
+                    *role = self.auxiliary_model.trim().to_owned();
+                }
+            }
+            models
         } else {
             Default::default()
         }
@@ -93,6 +254,36 @@ impl Settings {
             self.pipeline
         }
     }
+}
+
+#[test]
+fn auxiliary_model_fills_only_unassigned_supporting_roles() {
+    let mut settings: Settings =
+        serde_json::from_str(r#"{"mode":"server","model":"main"}"#).unwrap();
+    assert_eq!(
+        settings.active_models(),
+        story_runtime::StageModels::default()
+    );
+    assert!(!settings.manual_images);
+    settings.auxiliary_model = " helper ".into();
+    settings.models.director = "planner".into();
+    let roles = settings.active_models();
+    assert_eq!(roles.director, "planner");
+    assert_eq!(roles.choice, "helper");
+    assert!(roles.writer.is_empty());
+    let config = provider_config(&settings);
+    assert_eq!(config.model, "main");
+    assert_eq!(config.translation_model.as_deref(), Some("helper"));
+    settings.models.translator = "translator".into();
+    assert_eq!(
+        provider_config(&settings).translation_model.as_deref(),
+        Some("translator")
+    );
+    settings.mode = "builtin".into();
+    assert_eq!(
+        settings.active_models(),
+        story_runtime::StageModels::default()
+    );
 }
 
 fn default_mode() -> String {
@@ -110,8 +301,17 @@ impl Default for Settings {
             pipeline: Pipeline::Single,
             base_url: default_base_url(),
             model: String::new(),
+            auxiliary_model: String::new(),
+            auxiliary_url: String::new(),
+            images: Default::default(),
+            profiles: Vec::new(),
+            main_key: Default::default(),
+            auxiliary_key: Default::default(),
+            image_key: Default::default(),
+            manual_images: false,
             models: story_runtime::StageModels::default(),
             temperature: default_temperature(),
+            sampling: Sampling::default(),
             hardware_keyboard: false,
             reading: ReadingMode::Reader,
         }
@@ -175,13 +375,37 @@ pub fn provider_config(settings: &Settings) -> ProviderConfig {
             } else {
                 settings.base_url.trim().to_string()
             },
+            api_key: Some(settings.main_key.0.trim().to_owned()).filter(|s| !s.is_empty()),
             model: settings.model.trim().to_string(),
-            translation_model: Some(settings.models.translator.trim().to_owned())
+            translation_model: Some(settings.active_models().translator.trim().to_owned())
                 .filter(|name| !name.is_empty()),
             temperature: settings.temperature,
+            top_p: settings.sampling.top_p,
+            max_tokens: settings.sampling.max_tokens,
+            stream_turns: settings.sampling.stream,
             ..ProviderConfig::default()
         }
     }
+}
+
+pub fn auxiliary_config(settings: &Settings) -> ProviderConfig {
+    let mut config = provider_config(settings);
+    if settings.mode == "server" && !settings.auxiliary_url.trim().is_empty() {
+        config.base_url = settings.auxiliary_url.trim().to_owned();
+        config.api_key = Some(settings.auxiliary_key.0.trim().to_owned()).filter(|s| !s.is_empty());
+    }
+    if !settings.auxiliary_model.trim().is_empty() {
+        config.model = settings.auxiliary_model.trim().to_owned();
+    }
+    config
+}
+
+pub fn build_auxiliary(
+    settings: &Settings,
+) -> Result<Option<std::sync::Arc<dyn LlmProvider>>, String> {
+    (settings.mode == "server" && !settings.auxiliary_url.trim().is_empty())
+        .then(|| build_provider(&auxiliary_config(settings)))
+        .transpose()
 }
 
 /// Build the provider the session will call.
@@ -191,6 +415,12 @@ pub fn build_provider(config: &ProviderConfig) -> Result<std::sync::Arc<dyn LlmP
             config.clone(),
         )))
     } else {
+        if !valid_endpoint(&config.base_url) {
+            return Err("서버 주소는 인증 정보나 쿼리가 없는 HTTP(S) 주소여야 해요.".into());
+        }
+        if config.api_key.is_some() && !permits_api_key(&config.base_url) {
+            return Err("원격 서버에 API 키를 보낼 때는 HTTPS 주소를 사용하세요.".into());
+        }
         OpenAiCompatibleProvider::new(config.clone())
             .map(|provider| std::sync::Arc::new(provider) as std::sync::Arc<dyn LlmProvider>)
             .map_err(|e| e.to_string())

@@ -1,5 +1,7 @@
 //! The library: the pack bookshelf and where a session starts.
 
+mod backups;
+
 use nsh_base::{button, nav_page, theme};
 use nsh_core::prelude::*;
 
@@ -95,6 +97,7 @@ fn greeting_option_card(
 /// The library page (the stack's root).
 pub(crate) fn home_page() -> NavPage {
     let store = Store::from_context();
+    let backups_open = signal(false);
     let settings_btn = || ghost_button("설정…", || nav::push(nav::Route::Settings));
 
     nav_page()
@@ -103,6 +106,10 @@ pub(crate) fn home_page() -> NavPage {
         .when(!uses_custom_header(), |page| {
             page.header_right(settings_btn())
         })
+        .child(when(
+            move || backups_open.get(),
+            move || backups::dialog(store, backups_open),
+        ))
         .child(when(
             move || !store.greetings.get().is_empty(),
             move || {
@@ -166,6 +173,13 @@ pub(crate) fn home_page() -> NavPage {
                                 })
                             })),
                     )
+                    .child((idiom() != nsh_core::platform::Idiom::Terminal).then(|| {
+                        secondary_button("백업 · 데이터 이전", move || {
+                            if !store.opening() && !store.loading_packs() {
+                                backups_open.set(true);
+                            }
+                        })
+                    }))
                     .child(when(
                         move || store.loading_packs() || store.opening(),
                         move || {

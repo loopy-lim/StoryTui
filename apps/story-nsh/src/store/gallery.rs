@@ -123,6 +123,78 @@ impl Store {
         });
     }
 
+    pub fn generate_image(&self) {
+        if self.asset_busy.get_untracked() || self.image_job.get_untracked().is_some() {
+            return;
+        }
+        let Ok(assets) = self.assets() else {
+            self.image_status
+                .set("이 이야기에서 에셋을 저장할 수 없어요.".into());
+            return;
+        };
+        let settings = self.settings.get_untracked();
+        let prompt = self.image_prompt.get_untracked();
+        let token = CancellationToken::new();
+        self.image_job.set(Some(token.clone()));
+        self.asset_busy.set(true);
+        self.generated_id.set(None);
+        self.image_status.set("이미지 생성 중…".into());
+        let store = *self;
+        self.spawn_session(async move {
+            let cancel = token.clone();
+            let result = background(async move {
+                let bytes = tokio::select! {
+                    _ = cancel.cancelled() => return Err("요청을 취소했어요. 서버 작업은 계속될 수 있어요."),
+                    result = settings.images.generate(&prompt, &settings.image_key.0) => result?,
+                };
+                tokio::task::spawn_blocking(move || {
+                    story_assets::thumbnail(&bytes, 64).map_err(|_| "서버에서 받은 이미지가 손상됐거나 너무 큽니다.")?;
+                    Ok(bytes)
+                }).await.map_err(|_| "이미지 확인에 실패했어요.")?
+            }).await.unwrap_or(Err("이미지 작업이 중단됐어요."));
+            if token.is_cancelled() { return; }
+            store.image_job.set(None);
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(message) => {
+                    store.asset_busy.set(false);
+                    store.image_status.set(message.into());
+                    return;
+                }
+            };
+            store.image_status.set("갤러리에 저장 중…".into());
+            let session = store.session.with(|s| s.as_ref().map(|s| s.pack.clone()));
+            let job = store.io.with(|queue| queue.submit(move || {
+                let mut catalog = assets.load().map_err(|e| e.to_string())?;
+                let name = format!("생성 이미지 · {}", &Uuid::new_v4().to_string()[..8]);
+                let id = assets.import_local(&mut catalog, &name, &bytes).map_err(|e| e.to_string())?;
+                assets.save(&catalog).map_err(|e| e.to_string())?;
+                Ok((catalog, id))
+            }));
+            let saved = job.await;
+            if !store.session.with(|s| s.as_ref().zip(session.as_ref()).is_some_and(|(s, pack)| Arc::ptr_eq(&s.pack, pack))) { return; }
+            store.asset_busy.set(false);
+            match saved {
+                Ok((catalog, id)) => {
+                    store.catalog.set(Arc::new(catalog));
+                    store.generated_id.set(Some(id));
+                    store.image_status.set("갤러리에 저장했어요. 결과를 열어 본문에 넣을 수 있어요.".into());
+                }
+                Err(message) => store.image_status.set(format!("저장 실패: {message}")),
+            }
+        });
+    }
+
+    pub fn cancel_image(&self) {
+        if let Some(token) = self.image_job.get_untracked() {
+            token.cancel();
+            self.image_job.set(None);
+            self.asset_busy.set(false);
+            self.image_status
+                .set("요청을 취소했어요. 서버 작업은 계속될 수 있어요.".into());
+        }
+    }
+
     pub fn add_asset(&self) {
         let Some(pack) = self.session.with(|s| s.as_ref().map(|s| s.pack.clone())) else {
             return;

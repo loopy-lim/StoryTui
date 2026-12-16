@@ -1,11 +1,13 @@
 //! StoryTUI as a native app: the library, the story session, the settings.
 
 mod dirs;
+mod images;
 mod nav;
 mod pages;
 mod settings;
 mod shell;
 mod store;
+mod transfer;
 mod ui;
 
 pub use dirs::set_root_override;
@@ -32,6 +34,15 @@ pub fn App() -> impl IntoElement {
     let app = store::Store::new();
     provide_context(app);
 
+    effect(move || app.refresh_packs());
+    desktop::window()
+        .id("main")
+        .title("StoryTUI")
+        .default_size(Size::new(px(880.0), px(760.0)))
+        .content(move || app_surface(app))
+}
+
+fn app_surface(app: store::Store) -> impl IntoElement {
     if os().is_desktop() && idiom() != Idiom::Terminal {
         if matches!(
             os(),
@@ -59,11 +70,6 @@ pub fn App() -> impl IntoElement {
         }
         false
     });
-    effect(move || app.refresh_packs());
-    // The root view is the app's screen; the desktop runner puts it in the
-    // main window (`main.rs`'s `AppOptions` sizes it). Re-keying on the
-    // surface size remounts the tree when the window rotates or resizes,
-    // so no stale layout survives the change.
     view().flex_1().child(dynamic(move || {
         let size = window();
         untracked(|| {

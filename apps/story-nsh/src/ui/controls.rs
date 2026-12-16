@@ -131,6 +131,7 @@ pub fn select_control(
         .popup_ending_style(popup_edge_style)
         .backdrop_style(|s| s.bg(black().opacity(0.45)))
         .item_class("rounded-md px-3 py-2 text-sm data-focus:bg-accent selected:font-medium")
+        .item_style(|s| s.text_color(move || theme().foreground))
 }
 
 /// A segmented tab bar with a native sliding selection indicator.

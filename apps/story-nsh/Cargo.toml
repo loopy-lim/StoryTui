@@ -7,6 +7,10 @@ rust-version = "1.97"
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+zip.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+reqwest.workspace = true
 nsh-core = "0.9.0"
 nsh-base = "0.9.0"
 env_logger = "0.11"
@@ -26,6 +30,9 @@ tokio.workspace = true
 story-persistence = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+nsh-extra = { version = "0.9.0", features = ["share"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "0.9.0", default-features = false, features = ["term", "svg", "net"] }
