@@ -21,6 +21,7 @@ pub mod library;
 pub mod macros;
 pub mod media;
 pub use media::ExtractedMedia;
+pub mod modules;
 pub mod normalize;
 pub mod report;
 pub mod risum;

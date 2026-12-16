@@ -230,6 +230,9 @@ pub(crate) fn emit_named(
     // --- preserve the raw card ------------------------------------------------
     let raw_json = serde_json::to_string_pretty(&parsed.raw)
         .map_err(|e| format!("원본 카드를 직렬화하지 못했습니다: {e}"))?;
+    if let Some(bytes) = &parsed.bundled_module {
+        std::fs::write(out_dir.join("sources/module.risum"), bytes).map_err(|e| e.to_string())?;
+    }
     std::fs::write(out_dir.join("sources/card.json"), raw_json)
         .map_err(|e| format!("sources/card.json을 쓰지 못했습니다: {e}"))?;
 

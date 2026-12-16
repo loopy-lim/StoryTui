@@ -266,6 +266,7 @@ fn resolve_module_risum<R: Read + Seek>(
             return Some(entry_path);
         }
     };
+    parsed.bundled_module = Some(bytes);
     let regex_count = module.regex.len();
     let trigger_count = module.trigger_count.len();
     let (book, lore_notes) = normalize_risum_lore(&module);

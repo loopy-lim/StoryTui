@@ -6063,6 +6063,7 @@ dependencies = [
  "base64 0.22.1",
  "image",
  "png 0.17.16",
+ "regex",
  "serde",
  "serde_json",
  "story-assets",

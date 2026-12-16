@@ -126,8 +126,12 @@ fn default_mode() -> String {
     "normal".to_string()
 }
 
-/// Decode a `.risum` binary into its module JSON.
-pub fn decode_risum(bytes: &[u8]) -> Result<RisuModule, String> {
+/// Maximum decoded JSON payload accepted from a `.risum` container (32 MiB).
+const MAX_RISUM_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Extract the raw rpack-decoded JSON payload and embedded binary asset count
+/// from a `.risum` legacy binary container.
+pub fn extract_risum_payload(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
     let mut cursor = 0_usize;
     let read_byte = |cursor: &mut usize| -> Result<u8, String> {
         let byte = *bytes
@@ -149,12 +153,65 @@ pub fn decode_risum(bytes: &[u8]) -> Result<RisuModule, String> {
         .get(cursor..cursor + 4)
         .and_then(|slice| slice.try_into().ok())
         .map(u32::from_le_bytes)
-        .ok_or_else(|| "module.risum의 길이 필드가 잘렸습니다".to_string())?;
+        .ok_or_else(|| "module.risum의 길이 필드가 잘렸습니다".to_string())?
+        as usize;
     cursor += 4;
+    if length > MAX_RISUM_PAYLOAD_BYTES {
+        return Err(format!(
+            "module.risum 페이로드가 너무 큽니다 ({length} bytes)"
+        ));
+    }
+    let end = cursor
+        .checked_add(length)
+        .ok_or_else(|| "module.risum의 길이 필드가 오버플로우되었습니다".to_string())?;
     let encoded = bytes
-        .get(cursor..cursor + length as usize)
+        .get(cursor..end)
         .ok_or_else(|| "module.risum의 페이로드가 잘렸습니다".to_string())?;
+    cursor = end;
     let json_bytes: Vec<u8> = encoded.iter().map(|b| RPACK_DECODE[*b as usize]).collect();
+
+    let mut asset_count = 0_usize;
+    while cursor < bytes.len() {
+        let marker = bytes[cursor];
+        cursor += 1;
+        match marker {
+            0x00 => break,
+            0x01 => {
+                let asset_len = bytes
+                    .get(cursor..cursor + 4)
+                    .and_then(|slice| slice.try_into().ok())
+                    .map(u32::from_le_bytes)
+                    .ok_or_else(|| "module.risum의 에셋 길이 필드가 잘렸습니다".to_string())?
+                    as usize;
+                cursor += 4;
+                let asset_end = cursor
+                    .checked_add(asset_len)
+                    .ok_or_else(|| "module.risum의 에셋 길이가 오버플로우되었습니다".to_string())?;
+                if asset_end > bytes.len() {
+                    return Err("module.risum의 에셋 데이터가 잘렸습니다".to_string());
+                }
+                cursor = asset_end;
+                asset_count += 1;
+            }
+            other => {
+                return Err(format!(
+                    "module.risum에 알 수 없는 에셋 마커가 있습니다 (0x{other:02X})"
+                ));
+            }
+        }
+    }
+
+    Ok((json_bytes, asset_count))
+}
+
+/// Extract only the raw rpack-decoded JSON bytes from a `.risum` container.
+pub fn extract_risum_json(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    extract_risum_payload(bytes).map(|(json, _)| json)
+}
+
+/// Decode a `.risum` binary into its module JSON.
+pub fn decode_risum(bytes: &[u8]) -> Result<RisuModule, String> {
+    let json_bytes = extract_risum_json(bytes)?;
     let wrapper: RisumWrapper = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("module.risum을 해석하지 못했습니다: {e}"))?;
     Ok(wrapper.module)

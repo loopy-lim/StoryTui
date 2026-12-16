@@ -30,6 +30,7 @@ pub struct ParsedCard {
     /// Global lorebook recovered from a RisuAI `module.risum` container entry
     /// (`.charx` only); merged into the pack book by the scaffold.
     pub risum_book: Option<NormalizedBook>,
+    pub bundled_module: Option<Vec<u8>>,
     /// Additional media unpacked from the card container (`.charx` only):
     /// every referenced asset beyond the avatar and background that verified
     /// as image, audio or video. The importer does not store these — the
@@ -161,11 +162,27 @@ pub fn parse_card_json(text: &str) -> Result<ParsedCard, String> {
         background,
     };
 
+    let risu = &data["extensions"]["risuai"];
+    let regex = risu["customScripts"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let triggers = risu["triggerscript"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let bundled_module = if !regex.is_empty() || !triggers.is_empty() {
+        let module = serde_json::json!({"type":"risuModule", "module":{
+            "name":format!("{} · 카드 규칙",card.name), "regex":regex, "trigger":triggers
+        }});
+        Some(serde_json::to_vec(&module).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     Ok(ParsedCard {
         canonical,
         card_data: card,
         notes,
         risum_book: None,
+        bundled_module,
         media: Vec::new(),
         raw,
         spec_label,
