@@ -135,6 +135,44 @@ fn seek_past_four_gib_for_risu_media_and_reject_oversized_archives() {
 }
 
 #[test]
+fn risu_modules_and_card_rules_remain_opt_in_after_transfer() {
+    let root = tempdir().unwrap();
+    let data = serde_json::json!({"characters":[{"chaId":"c","name":"수현","firstMessage":"안녕", "customscript":[{"in":"하늘","out":"노을","type":"editinput"}]}],"modules":[{"name":"계절","id":"season","prompt":"겨울에 시작한다.","apiKey":"not-a-real-key"}]});
+    let plan = prepare(root.path(), &serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(plan.preview.details.contains("모듈 1개"));
+    let path = plan
+        .files
+        .iter()
+        .find(|p| p.ends_with("/sources/module.risum"))
+        .unwrap();
+    let bundled =
+        crate::extensions::Package::parse(fs::read(plan.stage.path().join(path)).unwrap()).unwrap();
+    assert_eq!(
+        bundled
+            .module
+            .input("하늘", &mut Default::default(), "수현"),
+        "노을"
+    );
+    let mut settings = plan
+        .commit(root.path(), true, Settings::default())
+        .unwrap()
+        .unwrap();
+    let installed = &mut settings.extensions.items[0];
+    assert!(!installed.enabled);
+    assert!(!String::from_utf8_lossy(&installed.package.bytes).contains("not-a-real-key"));
+    installed.enabled = true;
+    let path = root.path().join("portable.zip");
+    export(root.path(), &settings, None, &path).unwrap();
+    let fresh = tempdir().unwrap();
+    let plan = prepare_path(fresh.path(), &path).unwrap();
+    let restored = plan
+        .commit(fresh.path(), true, Settings::default())
+        .unwrap()
+        .unwrap();
+    assert!(!restored.extensions.items[0].enabled);
+}
+
+#[test]
 fn rollback_preserves_concurrent_file_and_conflicts() {
     let root = tempdir().unwrap();
     let path = root.path();

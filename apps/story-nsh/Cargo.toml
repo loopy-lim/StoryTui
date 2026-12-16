@@ -6,14 +6,18 @@ edition.workspace = true
 rust-version = "1.97"
 license.workspace = true
 
+[features]
+reference-ui = ["dep:nsh-base", "dep:story-tts"]
+
 [dependencies]
+mlua = { version = "0.11", features = ["lua54", "vendored"] }
+rquickjs = "0.15"
 base64.workspace = true
 zip.workspace = true
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 reqwest.workspace = true
-nsh-core = "0.9.0"
-nsh-base = "0.9.0"
-env_logger = "0.11"
+nsh-core = "0.10.0"
+nsh-base = { version = "0.10.0", optional = true }
 include_dir = "0.7"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -22,7 +26,7 @@ story-core = { workspace = true }
 story-provider = { workspace = true }
 story-runtime.workspace = true
 story-assets.workspace = true
-story-tts.workspace = true
+story-tts = { workspace = true, optional = true }
 tempfile.workspace = true
 url = "2.5"
 story-import.workspace = true
@@ -32,18 +36,10 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-nsh-extra = { version = "0.9.0", features = ["share"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.9.0", default-features = false, features = ["term", "svg", "net"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["term", "svg"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.9.0", default-features = false, features = ["term", "svg", "net"] }
+nsh-extra = { version = "0.10.0", features = ["share"] }
 
 [dev-dependencies]
+story-nsh = { path = ".", features = ["reference-ui"] }
 wiremock.workspace = true
-nsh-engine = "0.9.0"
-nsh-testing = { version = "0.9.0", features = ["live"] }
+nsh-engine = "0.10.0"
+nsh-testing = { version = "0.10.0", features = ["live"] }

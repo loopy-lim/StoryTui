@@ -1,0 +1,17 @@
+{
+  "type": "risuModule",
+  "module": {
+    "name": "여행 수첩",
+    "id": "storytui.travel",
+    "description": "여행자의 소지품과 여정을 기록합니다.",
+    "prompt": "여행자가 발견하는 장소의 소리를 묘사한다.",
+    "lorebook": [{"key":"등대", "comment":"등대의 빛", "content":"등대는 세 번 깜빡인다.", "mode":"normal", "insertorder":100}],
+    "regex": [{"comment":"여행 용어", "type":"editinput", "in":"목적지", "out":"등대", "flag":"g"}]
+  },
+  "storytui": {
+    "version": "1.0",
+    "choices": ["목적지로 걸어간다", "지도를 살펴본다"],
+    "panel": "<strong>여행 수첩</strong><br>나침반 · {{getvar::item.compass}}",
+    "script": { "language": "lua", "code": "vars['item.compass'] = (tonumber(vars['item.compass']) or 0) + 1; return text .. '\\n\\n나침반이 북쪽을 가리킨다.'" }
+  }
+}

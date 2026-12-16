@@ -189,6 +189,13 @@ fn prepare_reader(root: &Path, mut reader: impl Read + Seek) -> io::Result<Plan>
     let settings: Option<Settings> = if dir.join("settings.json").try_exists()? {
         let mut s: Settings = serde_json::from_slice(&read_limited(&dir.join("settings.json"))?)?;
         s.validate_transfer().map_err(invalid)?;
+        if s.extensions.items.iter().any(|m| m.enabled) {
+            for item in &mut s.extensions.items {
+                item.enabled = false;
+            }
+            warnings
+                .push("복원한 모듈은 꺼져 있습니다. 진행·모듈에서 내용을 확인하고 켜세요.".into());
+        }
         if s.mode != "builtin" {
             warnings.push(
                 "복원 직후에는 오프라인 모드입니다. 서버 주소를 확인한 뒤 직접 연결하세요.".into(),
@@ -289,11 +296,12 @@ fn prepare_reader(root: &Path, mut reader: impl Read + Seek) -> io::Result<Plan>
         return Err(invalid("복원할 내용이 없어요."));
     }
     let details = format!(
-        "이야기 {}개 · 저장 {}개 · 에셋 {}개 · 프리셋 {}개\n{}\n새 파일 {}개 · 동일 파일 {}개",
+        "이야기 {}개 · 저장 {}개 · 에셋 {}개 · 프리셋 {}개 · 모듈 {}개\n{}\n새 파일 {}개 · 동일 파일 {}개",
         titles.len(),
         slots,
         assets,
         settings.as_ref().map_or(0, |s| s.profiles.len()),
+        settings.as_ref().map_or(0, |s| s.extensions.items.len()),
         titles.join(", "),
         files.len(),
         unchanged.len()
@@ -361,6 +369,15 @@ impl Plan {
                     for profile in settings.profiles {
                         if !current.profiles.iter().any(|p| p.name == profile.name) {
                             current.profiles.push(profile);
+                        }
+                    }
+                    for module in settings.extensions.items {
+                        if !current.extensions.items.iter().any(|m| {
+                            m.package.module.name == module.package.module.name
+                                || (!module.package.module.id.is_empty()
+                                    && m.package.module.id == module.package.module.id)
+                        }) {
+                            current.extensions.items.push(module);
                         }
                     }
                     current.validate_transfer().map_err(invalid)?;

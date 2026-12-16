@@ -2,8 +2,7 @@
 
 The same deterministic story engine as the terminal app, as a native app
 for the desktops and the phone, built with [NSH (Native
-Shell)](https://nsh.dev): one Rust codebase, platform UI on iOS and
-Android, GTK on Linux, AppKit on macOS, Win32 on Windows.
+Shell)](https://nsh.dev). `App.tsx` mounts the NSH native window. The library, story screens and panels are TSX components. `state.ts` defines their contract with the Rust session in `src/bridge.rs`. No browser or web view is involved.
 
 - The two interactive hosts share `story-core`'s `reduce`/`EngineEffect` loop,
   the `story-runtime` stream pump, and snapshot validation. NSH queues save
@@ -14,11 +13,12 @@ Android, GTK on Linux, AppKit on macOS, Win32 on Windows.
 
 ## Running
 
-Use NSH 0.9.0 and Rust 1.97 or newer. See the [migration record](../../docs/NSH-MIGRATION.md) for platform verification status.
+Use NSH 0.10.0 and Rust 1.97 or newer. See the [migration record](../../docs/NSH-MIGRATION.md) for platform verification status.
 
 ```sh
-cargo run -p story-nsh                 # desktop (GTK on Linux)
-export PATH="$HOME/.nsh:$PATH"
+nsh upgrade stable
+nsh check apps/story-nsh
+cargo run -p story-nsh                 # forwards to nsh run, using App.tsx
 nsh run apps/story-nsh                 # dev host with hot reload
 nsh run apps/story-nsh --target tui    # NSH terminal host; no system file picker
 nsh run apps/story-nsh --target ios    # simulator (needs macOS)
@@ -60,7 +60,7 @@ Open **서재 → 백업 · 데이터 이전** on a graphical host. Save the who
 
 Choose **백업 파일 선택…** to preview a restore. The app checks paths, file hashes, packs, saves and cataloged media before installing anything. Identical files are reused. A conflicting pack and its saves are skipped, as are incompatible save generations. Settings replacement is opt-in and starts offline. Use a fresh `STORYTUI_HOME` if you need both versions of a conflicting story. Backups support up to 32 GiB (archive and expanded data) and 100,000 files. Individual ZIP entries are limited to 256 MiB, catalog media to 32 MiB each. Hidden pack paths and unsupported file types can prevent export. The picker opens a path rather than loading the whole backup into RAM. Allow twice the expanded size for staging and installation, plus room for the archive itself. Mobile pickers may also create a local copy.
 
-The same picker accepts unencrypted RisuAI local `.bin` backups, current `RISUSAVE` databases and database JSON. Prefer a local backup: a standalone database lacks external media and cold storage payloads. Individual characters, global lore, supported media and chat rooms are converted. Each imported room gets a named save; the active room also becomes the initial autosave. Use **이야기 메뉴 → 불러오기…** to switch rooms. Model IDs and sampling presets can be added without replacing existing names. Configure your own server and credentials afterward. Groups, trash, plugins, scripts, chat-local lore and memory are not migrated. Encrypted, remote-only and legacy MessagePack databases require a new local export from RisuAI.
+The same picker accepts unencrypted RisuAI local `.bin` backups, current `RISUSAVE` databases and database JSON. Prefer a local backup: a standalone database lacks external media and cold storage payloads. Individual characters, global lore, supported media and chat rooms are converted. Each imported room gets a named save; the active room also becomes the initial autosave. Use **이야기 메뉴 → 불러오기…** to switch rooms. Model IDs and sampling presets can be added without replacing existing names. Configure your own server and credentials afterward. Imported modules start disabled. Groups, trash, native RisuAI plugin execution, chat-local lore and memory are not migrated. Encrypted, remote-only and legacy MessagePack databases require a new local export from RisuAI.
 
 `tests/fixtures/risu-split.risudat` is synthetic data written by RisuAI's `RisuSaveEncoder` (upstream revision `a82c63f72ace7c1c03f7d1a7601dbd2c27302a9f`, gzip and split chats enabled). Its test key is a dummy string used to check credential exclusion.
 
@@ -82,11 +82,26 @@ it never requests paid generation.
 
 **인물·기억·로어북…** shows cast stats, memories and lore switches. Changes apply to the session. Use **이 팩에 로어북 저장** to update an existing `lorebook.toml` for future sessions. On macOS, local reading uses `say`. In server mode, speech synthesis is a separate opt-in request that sends the latest narration to the displayed endpoint. Opening the journal alone does not send it.
 
+## Play modes and modules
+
+Open **진행·모듈** in a story. Free chat hides suggestions. Mixed mode keeps both suggestions and the composer. Interactive fiction hides the composer while choices are available, except while editing. The recommendation count, instructions, fixed actions and risk labels are per story. A model may return fewer actions than requested.
+
+Under **모듈 관리**, install a `.risum` or JSON file, review its warnings, select a scope, enable it and apply. Modules run in list order. Installation, replacement and restoration do not grant code permission. Global modules can change every story's prompts and generated text. Review the source before enabling a module: prompts and variables may reach your configured model. Do not put secrets in modules, notes or variables; full backups include these settings.
+
+The importer supports a subset of RisuAI lore, prompts, CBS expressions, regex replacements and conditional triggers. It does not run native plugin code, load arbitrary HTML, or emulate every V2 trigger. Display substitutions use temporary variables. Input changes commit with the generated turn. Continuing a turn processes only the new prose. The `item.` variable prefix adds inventory entries.
+
+[Travel notebook](tests/fixtures/travel-module.json) is a working example. The optional `storytui` JSON object adds `choices`, `panel`, `version` and a `script` with `language` (`lua` or `js`) and `code`. For example, `vars.hp = Number(vars.hp || 10) - 1; return text;` changes the room's HP in a JS output hook. Hooks receive `text` and `vars`, must return nonempty text, and have no host file or network APIs. JS RegExp is disabled; use module regex rules. Script approval expires on restart. These are resource-limited in-process interpreters, not OS sandboxes.
+
+Limits: 32 packages, 2 MiB each, 16 MiB total. A room holds up to 128 variables (4 KiB per value, 64 KiB total). Module export shares the package, not conversations or permission grants.
+
 ## Tests
 
 ```sh
 cargo test -p story-nsh
+scripts/test-nsh-tsx.sh
 ```
+
+The shell test drives the actual `App.tsx` against an isolated offline library. The earlier Rust UI under `tests/reference/` is only compiled with `reference-ui` for the Rust regression suite. It is not registered as an NSH app root.
 
 One end-to-end test drives the whole app headlessly: the library scan, a
 free-action turn, a manual save, leave + autosave resume, a slot load, and

@@ -103,6 +103,12 @@ pub fn settings_path() -> PathBuf {
     data_root().join("settings.json")
 }
 
+/// Where the library's own organization lives (favorites, folders, tags,
+/// sort order): one file beside the settings, separate from the packs.
+pub fn library_index_path() -> PathBuf {
+    data_root().join("library.json")
+}
+
 /// Extract the bundled starter pack when no copy exists yet.
 pub fn ensure_starter_pack() {
     let target = stories_dir().join("rainy-reunion");
@@ -127,7 +133,53 @@ fn extract_dir(dir: &Dir, target: &Path) {
     }
 }
 
-/// One selectable pack on the library screen.
+/// The card a pack was imported from (`sources/card.json`), as the importer
+/// preserved it: who made the character, its tags and description.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardSource {
+    pub name: String,
+    pub creator: Option<String>,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl CardSource {
+    /// `None` for a native pack (no `sources/card.json`), or an unreadable one.
+    pub fn load(pack_root: &Path) -> Option<Self> {
+        let path = pack_root.join("sources").join("card.json");
+        let bytes = read_capped(&path, MAX_CARD_BYTES)?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        // Character Card V2/V3 keep the fields under `data`; V1 has them at
+        // the top level.
+        let data = json.get("data").unwrap_or(&json);
+        let string = |key: &str| {
+            data.get(key)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let tags = data
+            .get("tags")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|tag| tag.as_str())
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Some(Self {
+            name: string("name").unwrap_or_default(),
+            creator: string("creator"),
+            description: string("description"),
+            tags,
+        })
+    }
+}
+
+/// One selectable character on the library grid: a pack plus what the grid
+/// and its details show without loading the pack.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackMeta {
     /// Directory name under `stories/` (identity for opening).
@@ -138,6 +190,36 @@ pub struct PackMeta {
     pub title: String,
     /// Language tag from `story.toml`.
     pub language: String,
+    /// `story_id` from `story.toml`: the key its saves are filed under.
+    pub story_id: String,
+    /// Genre tags from `story.toml`.
+    pub genres: Vec<String>,
+    /// The cover: the first character portrait, else a location image.
+    pub cover: Option<PathBuf>,
+    pub backdrops: Vec<PathBuf>,
+    /// Character portraits under `images/characters/`.
+    pub portraits: usize,
+    /// Images elsewhere under `images/`.
+    pub images: usize,
+    /// Alternate greetings (`greetings/*.md`), beyond the card's first.
+    pub greetings: usize,
+    /// Lorebook entries.
+    pub lorebook: usize,
+    /// The card it was imported from, for an imported pack.
+    pub card: Option<CardSource>,
+    /// What the details show and the search finds: the card's description,
+    /// else the first character's, else the first paragraph of the world.
+    pub description: Option<String>,
+}
+
+const MAX_CARD_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Scan the stories directory for loadable packs. Broken entries are skipped,
@@ -165,11 +247,24 @@ pub fn scan_packs() -> Vec<PackMeta> {
             .map_err(|e| e.to_string())
             .and_then(|text| parse_manifest(&text));
         match parsed {
-            Ok((title, language)) => packs.push(PackMeta {
+            Ok(manifest) => packs.push(PackMeta {
                 dir_name,
+                cover: ["images/characters", "images/locations", "images"]
+                    .into_iter()
+                    .find_map(|folder| image_files(&path.join(folder)).into_iter().next()),
+                backdrops: image_files(&path.join("images/locations")),
+                portraits: count_files(&path.join("images/characters")),
+                images: count_files_recursive(&path.join("images"))
+                    .saturating_sub(count_files(&path.join("images/characters"))),
+                greetings: count_files(&path.join("greetings")),
+                lorebook: count_table_rows(&path.join("lorebook.toml"), "entries"),
+                card: CardSource::load(&path),
+                description: description_of(&path),
                 path,
-                title,
-                language,
+                title: manifest.title,
+                language: manifest.language,
+                story_id: manifest.story_id,
+                genres: manifest.genres,
             }),
             Err(error) => {
                 tracing::warn!(pack = %dir_name, %error, "pack scan skipped a broken pack")
@@ -180,25 +275,119 @@ pub fn scan_packs() -> Vec<PackMeta> {
     packs
 }
 
-#[derive(serde::Deserialize)]
+/// The description a character shows, read without loading the pack.
+fn description_of(pack_root: &Path) -> Option<String> {
+    let text = |relative: &str| {
+        read_capped(&pack_root.join(relative), MAX_CARD_BYTES)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    };
+    if let Some(card) = CardSource::load(pack_root)
+        && let Some(description) = card.description
+    {
+        return Some(description);
+    }
+    if let Some(characters) = text("characters.toml")
+        && let Some(description) = crate::store::library::toml_edit::get_string(
+            &characters,
+            Some("characters"),
+            "description_md",
+        )
+        && !description.trim().is_empty()
+    {
+        return Some(description);
+    }
+    text("world.md").and_then(|world| {
+        world
+            .split("\n\n")
+            .map(str::trim)
+            .find(|paragraph| !paragraph.is_empty() && !paragraph.starts_with('#'))
+            .map(str::to_owned)
+    })
+}
+
+fn image_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_image(path))
+        .collect();
+    files.sort();
+    files
+}
+
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp"
+            )
+        })
+}
+
+fn count_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().is_file())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn count_files_recursive(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                count_files_recursive(&path)
+            } else {
+                usize::from(path.is_file())
+            }
+        })
+        .sum()
+}
+
+/// How many rows a `[[name]]` array-of-tables header opens in a TOML file.
+fn count_table_rows(path: &Path, name: &str) -> usize {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let header = format!("[[{name}]]");
+    text.lines().filter(|line| line.trim() == header).count()
+}
+
+#[derive(Default, serde::Deserialize)]
 struct PackManifest {
     #[serde(default)]
     title: String,
     #[serde(default)]
     language: String,
+    #[serde(default)]
+    story_id: String,
+    #[serde(default)]
+    genres: Vec<String>,
 }
 
-fn parse_manifest(text: &str) -> Result<(String, String), String> {
-    let manifest: PackManifest =
-        toml_manifest(text).map_err(|e| format!("story.toml 파싱 실패: {e}"))?;
-    Ok((manifest.title, manifest.language))
+fn parse_manifest(text: &str) -> Result<PackManifest, String> {
+    toml_manifest(text).map_err(|e| format!("story.toml 파싱 실패: {e}"))
 }
 
-/// Minimal TOML subset for `title = "..."` / `language = "..."` top-level
-/// string keys, avoiding a toml dependency in this crate.
+/// Minimal TOML subset for the top-level `title = "..."`, `language = "..."`,
+/// `story_id = "..."` string keys and the `genres = ["...", ...]` array,
+/// avoiding a toml dependency in this crate. Unquoted values are taken as
+/// they are written, as the schema allows a bare word.
 fn toml_manifest(text: &str) -> Result<PackManifest, String> {
-    let mut title = String::new();
-    let mut language = String::new();
+    let mut manifest = PackManifest::default();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -207,13 +396,27 @@ fn toml_manifest(text: &str) -> Result<PackManifest, String> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let key = key.trim();
-        let value = value.trim().trim_matches('"').to_string();
-        match key {
-            "title" => title = value,
-            "language" => language = value,
+        match key.trim() {
+            "title" => manifest.title = unquote(value.trim()),
+            "language" => manifest.language = unquote(value.trim()),
+            "story_id" => manifest.story_id = unquote(value.trim()),
+            "genres" => manifest.genres = quoted_items(value),
             _ => {}
         }
     }
-    Ok(PackManifest { title, language })
+    Ok(manifest)
+}
+
+fn unquote(value: &str) -> String {
+    value.trim().trim_matches('"').to_string()
+}
+
+fn quoted_items(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter_map(|item| {
+            let item = item.trim().trim_matches(['[', ']', '"', ' ']);
+            (!item.is_empty()).then(|| item.to_owned())
+        })
+        .collect()
 }

@@ -17,5 +17,6 @@
 !/stories/starlight-station/
 
 # NSH 앱 빌드 산출물 (2.4GB .nsh 런타임·APK 제외)
+/.nsh/
 apps/story-nsh/.nsh/
 apps/story-nsh/target/

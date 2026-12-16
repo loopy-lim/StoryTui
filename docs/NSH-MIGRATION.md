@@ -1,5 +1,11 @@
 # NSH 스토리 엔진 이행 기록
 
+## NSH 0.10.0 · 현재 실행 경로
+
+`apps/story-nsh/nsh.json`의 `entry`는 `App.tsx`다. `rust: "."`은 화면 루트가 아니라 `src/native` 모듈을 등록한다. TSX가 네이티브 뷰와 입력·패널 상태를 관리하고, `src/bridge.rs`는 Rust 엔진에 명령을 전달하고 키를 제외한 상태를 돌려준다. `cargo run -p story-nsh`도 NSH CLI로 같은 앱을 연다.
+
+Linux GTK에서 채팅·소설·시네마 전환, 한글 전송과 저장을 확인했다. `scripts/test-nsh-tsx.sh`는 임시 데이터로 앱을 연다. `cargo test`의 `tests/reference/` 화면 테스트는 이전 구현의 회귀 검사용이며 TSX 검증과 별개다. 아래 0.9.0 기록은 이전 구현의 결과이며 새 버전의 모바일 실행을 보증하지 않는다.
+
 ## Phase 0 — 조사 결과
 
 - `crates/story-model/src/{director,state,pack,history,view}.rs`: `DirectorPlan`에는 이미 장면 목표, 비트, 감정선, 복장, 주변 상황, 공개/비공개 사실, 충돌 검사, 패치와 선택지가 있다. `CharacterState`는 관계·감정·지식의 권위 있는 상태다. `StoryPack`은 설정과 규칙의 입력이고, `HistoryEntry`의 본문은 `narration` 문자열이다. `AppViewModel`은 현재 턴의 투영이며 NSH `HistoryBlock`은 오프닝과 과거 턴을 별도로 복사한다. 어느 쪽도 미디어 재생 기록이 아니다.

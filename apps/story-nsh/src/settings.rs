@@ -110,6 +110,8 @@ pub fn permits_api_key(endpoint: &str) -> bool {
 /// Provider selection plus the sampling preset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub extensions: crate::extensions::Extensions,
     /// `"builtin"` (offline built-in engine) or `"server"` (OpenAI-compatible).
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -150,6 +152,20 @@ pub struct Settings {
     pub hardware_keyboard: bool,
     #[serde(default)]
     pub reading: ReadingMode,
+    #[serde(default)]
+    pub layouts: std::collections::BTreeMap<String, Layout>,
+    #[serde(default)]
+    pub chose_layout: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub mode: ReadingMode,
+    pub size: i8,
+    pub leading: i8,
+    pub font: i8,
+    pub light: i8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +179,7 @@ pub enum ReadingMode {
 
 impl Settings {
     pub fn validate_transfer(&self) -> Result<(), &'static str> {
+        self.extensions.validate()?;
         let mut current = self.clone();
         if self.profiles.len() > 32 {
             return Err("모델 프리셋이 32개를 초과했어요.");
@@ -297,6 +314,7 @@ fn default_temperature() -> f32 {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            extensions: Default::default(),
             mode: default_mode(),
             pipeline: Pipeline::Single,
             base_url: default_base_url(),
@@ -314,6 +332,8 @@ impl Default for Settings {
             sampling: Sampling::default(),
             hardware_keyboard: false,
             reading: ReadingMode::Reader,
+            layouts: Default::default(),
+            chose_layout: false,
         }
     }
 }

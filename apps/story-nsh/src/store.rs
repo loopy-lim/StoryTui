@@ -19,7 +19,9 @@ use story_persistence::{PackLoader, SaveStore, SlotMeta};
 use story_provider::LlmProvider;
 use story_runtime::Stage;
 
+mod extensions;
 mod gallery;
+pub(crate) mod library;
 mod transfers;
 use story_runtime::automation::{AUTO_RETRY_DELAY, TurnAutomation};
 use story_runtime::saves::{self, SaveQueue};
@@ -28,6 +30,10 @@ use tokio_util::sync::CancellationToken;
 use crate::dirs::PackMeta;
 use crate::nav::{self, Route};
 use crate::settings::{self, Settings};
+
+pub use library::{
+    CharacterEdit, Filter, RoomMeta, Sort, description_of, parse_tags, relative_time,
+};
 
 /// One narration block in the reading scroll.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +71,9 @@ pub struct Session {
     automation: TurnAutomation,
     assets: Result<AssetStore, String>,
     thumbnails: gallery::ThumbnailCache,
+    pending_vars: Option<crate::extensions::Vars>,
+    variant_vars: std::collections::VecDeque<(u32, String, crate::extensions::Vars)>,
+    pub room: Option<library::Room>,
 }
 
 impl Session {
@@ -91,6 +100,7 @@ pub struct Store {
     opening: Signal<bool>,
     pub greetings: Signal<Vec<String>>,
     pub transfer: transfers::Transfers,
+    pub library: library::Library,
     greeting_reply: Stored<Option<tokio::sync::oneshot::Sender<Option<usize>>>>,
     catalog: Signal<Arc<Catalog>>,
     asset_busy: Signal<bool>,
@@ -104,6 +114,7 @@ pub struct Store {
     history: Signal<Vec<HistoryBlock>>,
     preview: Signal<String>,
     pub draft: Signal<String>,
+    requested_choices: Signal<Option<Uuid>>,
     pub editing: Signal<bool>,
     pub editing_entry: Signal<Option<Uuid>>,
     pub editing_draft: Signal<String>,
@@ -127,6 +138,7 @@ impl Store {
             opening: signal(false),
             greetings: signal(Vec::new()),
             transfer: transfers::Transfers::new(),
+            library: Self::new_library(),
             greeting_reply: stored(None),
             catalog: signal(Arc::new(Catalog::default())),
             asset_busy: signal(false),
@@ -138,6 +150,7 @@ impl Store {
             history: signal(Vec::new()),
             preview: signal(String::new()),
             draft: signal(String::new()),
+            requested_choices: signal(None),
             editing: signal(false),
             editing_entry: signal(None),
             editing_draft: signal(String::new()),
@@ -148,7 +161,9 @@ impl Store {
         }
     }
 
-    fn spawn_session(&self, task: impl Future<Output = ()> + 'static) {
+    /// Run a task under the store's owner, so it outlives the page or
+    /// dialog that asked for it.
+    pub(crate) fn spawn_session(&self, task: impl Future<Output = ()> + 'static) {
         self.owner.run(|| {
             spawn(task);
         });
@@ -177,16 +192,21 @@ impl Store {
     }
 
     /// Scan the stories directory and extract the starter pack on first run.
+    /// The chat rooms on disk are read in the same pass.
     pub fn refresh_packs(&self) {
         let store = *self;
         self.loading_packs.set(true);
         let scan = blocking(|| {
             crate::dirs::ensure_starter_pack();
-            crate::dirs::scan_packs()
+            (crate::dirs::scan_packs(), library::scan_rooms())
         });
-        spawn(async move {
+        self.spawn_session(async move {
             match scan.await {
-                Ok(packs) => store.packs.set(packs),
+                Ok((packs, rooms)) => {
+                    store.seed_library(&packs);
+                    store.packs.set(packs);
+                    store.library.rooms.set(rooms);
+                }
                 Err(error) => tracing::warn!(%error, "pack scan join failed"),
             }
             store.loading_packs.set(false);
@@ -232,89 +252,15 @@ impl Store {
         });
     }
 
-    /// Open a pack and start (or resume) a session.
-    pub fn open_pack(&self, meta: PackMeta) {
-        if self.opening.get_untracked() {
-            return;
-        }
-        self.opening.set(true);
-        self.notice.set(None);
-        let store = *self;
-        let root = crate::dirs::saves_dir();
-        let load = self.io.with(|queue| {
-            queue.submit(move || {
-                let pack = Arc::new(PackLoader::load(&meta.path).map_err(|e| e.to_string())?);
-                let saves = SaveStore::open(&root).map_err(|e| e.to_string())?;
-                let resumed = saves::resume(&saves, &pack);
-                let assets = AssetStore::new(&meta.path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|store| {
-                        store
-                            .load()
-                            .map(|index| (store, index))
-                            .map_err(|e| e.to_string())
-                    });
-                let greetings = if matches!(resumed, Ok(None)) {
-                    story_runtime::greetings::alternatives(&pack)
-                } else {
-                    vec![]
-                };
-                Ok((pack, saves, resumed, assets, greetings))
-            })
-        });
-        self.spawn_session(async move {
-            let result = match load.await {
-                Ok((mut pack, saves, resumed, assets, greetings)) => {
-                    if !greetings.is_empty() {
-                        let (reply, choice) = tokio::sync::oneshot::channel();
-                        store.greeting_reply.with(|slot| *slot = Some(reply));
-                        store.greetings.set(
-                            greetings
-                                .iter()
-                                .map(|s| story_runtime::greetings::label(s))
-                                .collect(),
-                        );
-                        match choice.await.ok().flatten() {
-                            Some(0) => {}
-                            Some(index) if index <= greetings.len() => {
-                                Arc::make_mut(&mut pack).opening_md = greetings[index - 1].clone()
-                            }
-                            _ => {
-                                store.opening.set(false);
-                                return;
-                            }
-                        }
-                    }
-                    store.start_session(pack, saves, resumed, assets)
-                }
-                Err(message) => Err(message),
-            };
-            if let Err(message) = result {
-                tracing::warn!(%message, "pack open failed");
-                store.notice.set(Some(DomainErrorView {
-                    code: "pack_open_failed".to_string(),
-                    title_ko: "이야기를 열지 못했어요".to_string(),
-                    message_ko: message,
-                    recoverable: true,
-                }));
-            }
-            store.opening.set(false);
-        });
-    }
-
-    pub fn choose_greeting(&self, choice: Option<usize>) {
-        self.greetings.set(Vec::new());
-        if let Some(reply) = self.greeting_reply.with(Option::take) {
-            let _ = reply.send(choice);
-        }
-    }
-
+    /// Start a session over a pack: the restored engine (or a fresh one) in
+    /// the given room, whose slot the autosave goes to.
     fn start_session(
         &self,
         pack: Arc<StoryPack>,
         saves: SaveStore,
         restored: Result<Option<EngineState>, String>,
         assets: Result<(AssetStore, Catalog), String>,
+        room: Option<library::Room>,
     ) -> Result<(), String> {
         let settings = self.settings.get_untracked();
         let config = settings::provider_config(&settings);
@@ -355,6 +301,8 @@ impl Store {
                 top_p: config.top_p,
                 automation: TurnAutomation::default(),
                 thumbnails: gallery::ThumbnailCache::default(),
+                pending_vars: None,
+                variant_vars: Default::default(),
                 assets: assets.map(|(store, catalog)| {
                     self.catalog.set(Arc::new(catalog));
                     store
@@ -365,11 +313,13 @@ impl Store {
                 last_auxiliary: false,
                 saves,
                 cancel: None,
+                room,
             });
         });
         if !start_new {
             self.refresh_view_from_engine();
         }
+        self.library.details.set(None);
         nav::push(Route::Story);
         if start_new {
             self.dispatch(EngineCommand::StartNewGame);
@@ -536,6 +486,75 @@ impl Store {
         self.settings.get()
     }
 
+    pub fn layout_keys(&self) -> (String, String) {
+        self.session.with(|slot| {
+            slot.as_ref()
+                .map(|s| {
+                    let story = &s.engine.game.story_id;
+                    let room = s
+                        .room
+                        .as_ref()
+                        .map(|r| r.slot_id.clone())
+                        .unwrap_or_else(|| story_runtime::saves::autosave_slot(story));
+                    (format!("story:{story}"), format!("room:{room}"))
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn layout(&self) -> settings::Layout {
+        let (story, room) = self.layout_keys();
+        self.settings.with(|s| {
+            s.layouts
+                .get(&room)
+                .or_else(|| s.layouts.get(&story))
+                .copied()
+                .unwrap_or(settings::Layout {
+                    mode: s.reading,
+                    ..Default::default()
+                })
+        })
+    }
+
+    pub fn set_layout(&self, value: settings::Layout, room_only: bool) {
+        let (story, room) = self.layout_keys();
+        let mut saved = self.settings.get_untracked();
+        if story.is_empty() {
+            saved.reading = value.mode;
+        } else if room_only {
+            saved.layouts.insert(room, value);
+        } else {
+            saved.layouts.remove(&room);
+            saved.layouts.insert(story, value);
+        }
+        saved.chose_layout = true;
+        self.settings.set(saved.clone());
+        let persist = self
+            .io
+            .with(|queue| queue.submit(move || settings::save(&saved)));
+        self.spawn_session(async move {
+            if let Err(message) = persist.await {
+                tracing::warn!(%message,"layout save failed");
+            }
+        });
+    }
+
+    pub fn location_id(&self) -> String {
+        self.session.with(|slot| {
+            slot.as_ref()
+                .map(|s| s.engine.game.location.0.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn speaker(&self) -> String {
+        self.session.with(|slot| {
+            slot.as_ref()
+                .map(|s| crate::extensions::character(&s.pack).to_owned())
+                .unwrap_or_default()
+        })
+    }
+
     /// Change settings, persist them, and apply them to an idle session.
     pub fn apply_settings(&self, mut next: Settings) {
         let previous = self.settings.get_untracked();
@@ -648,6 +667,10 @@ impl Store {
 
     /// Re-roll the offered choices.
     pub fn regenerate_choices(&self) {
+        self.requested_choices.set(
+            self.session
+                .with(|slot| slot.as_ref()?.engine.game.stable_generation_id),
+        );
         self.dispatch(EngineCommand::RegenerateChoices);
     }
 
@@ -686,6 +709,7 @@ impl Store {
         self.view.set(None);
         self.history.set(Vec::new());
         self.notice.set(None);
+        self.refresh_rooms();
         nav::truncate(1);
     }
 
@@ -715,12 +739,24 @@ impl Store {
         let Some((saves, pack, envelope)) = self.session.with(|slot| {
             let session = slot.as_ref()?;
             let game = &session.engine.game;
-            let id = if slot_id == AUTOSAVE_SLOT {
-                saves::autosave_slot(&game.story_id)
-            } else {
-                slot_id
-            };
-            let description = description
+            let autosave = saves::autosave_slot(&game.story_id);
+            // The engine's autosave goes to the room the session plays in
+            // and, in a named room, is named after it; the default room and
+            // a manual slot keep their turn label.
+            let room = (slot_id == AUTOSAVE_SLOT)
+                .then_some(session.room.as_ref())
+                .flatten()
+                .filter(|room| room.name.is_some());
+            let id = room
+                .map(|room| room.slot_id.clone())
+                .unwrap_or(if slot_id == AUTOSAVE_SLOT {
+                    autosave
+                } else {
+                    slot_id
+                });
+            let description = room
+                .and_then(|room| room.name.clone())
+                .or(description)
                 .or_else(|| Some(format!("턴 {} — {}", game.turn, game.current_scene_id)));
             Some((
                 session.saves.clone(),
@@ -780,12 +816,17 @@ impl Store {
             return;
         };
         let source = pack.clone();
+        // A named room recovers from its own slot's backups.
+        let room = self.session_room().map(|room| room.slot_id);
         let restored = self
             .io
             .with(|queue| {
                 queue.submit(move || {
                     let Some(slot_id) = slot_id else {
-                        return saves::recover_autosave(&saves, &source);
+                        return match room {
+                            Some(slot_id) => library::recover_room(&saves, &source, &slot_id),
+                            None => saves::recover_autosave(&saves, &source),
+                        };
                     };
                     let envelope = saves.load(&slot_id).map_err(|error| error.to_string())?;
                     saves::restore(&source, envelope)
@@ -806,6 +847,8 @@ impl Store {
                     }
                     session.pipeline.configure(&mut engine);
                     session.automation.reset_turn();
+                    session.pending_vars = None;
+                    session.variant_vars.clear();
                     session.engine = engine;
                 }
             })
@@ -843,7 +886,7 @@ impl Store {
                     | EngineCommand::TranslationFailed { .. }
             );
             session.automation.observe(&cmd);
-            match reduce(&session.engine, cmd, &session.pack) {
+            match session.reduce_with_extensions(cmd, &self.settings.get_untracked().extensions) {
                 Ok(mut transition) => {
                     if accepting
                         && !self.settings.get_untracked().manual_images
@@ -923,7 +966,12 @@ impl Store {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "engine rejected command");
-                    Some(Vec::new())
+                    Some(vec![EngineEffect::ShowRecoverableError(DomainErrorView {
+                        code: "command_rejected".into(),
+                        title_ko: "요청을 처리하지 못했어요".into(),
+                        message_ko: error,
+                        recoverable: true,
+                    })])
                 }
             }
         });
@@ -1027,6 +1075,22 @@ impl Store {
             session.last_auxiliary = matches!(stage, Stage::Director(_) | Stage::Translation(_))
                 || (pending.choice_refresh && matches!(stage, Stage::Turn(_)));
             session.models.apply(&mut stage, pending.choice_refresh);
+            let play = self
+                .settings
+                .with_untracked(|s| s.extensions.policy(&session.engine.game));
+            if !play.prompt.trim().is_empty() && play.mode != crate::extensions::Mode::Chat {
+                let messages = match &mut stage {
+                    Stage::Director(request) => Some(&mut request.messages),
+                    Stage::Turn(request) => Some(&mut request.messages),
+                    _ => None,
+                };
+                if let Some(system) =
+                    messages.and_then(|ms| ms.iter_mut().find(|m| m.role == "system"))
+                {
+                    system.content.push_str("\n선택지 작성 지침: ");
+                    system.content.push_str(&play.prompt);
+                }
+            }
             match &mut stage {
                 Stage::Director(request) => {
                     request.temperature = session.temperature;
@@ -1116,12 +1180,16 @@ impl Store {
             let Some(session) = slot.as_ref() else {
                 return Vec::new();
             };
+            let extras = self.settings.get_untracked().extensions;
+            let display = |text: &str| {
+                extensions::display(text, &session.engine.game, &session.pack, &extras)
+            };
             let mut blocks = Vec::with_capacity(session.engine.game.history.len() + 1);
             blocks.push(HistoryBlock {
                 id: None,
                 turn: 0,
                 player_text: None,
-                narration: session.pack.opening_md.clone(),
+                narration: display(&session.pack.opening_md),
                 media: Vec::new(),
             });
             for entry in &session.engine.game.history {
@@ -1132,7 +1200,7 @@ impl Store {
                         .player_action
                         .as_ref()
                         .map(|a| a.original_text.clone()),
-                    narration: entry.narration.clone(),
+                    narration: display(&entry.narration),
                     media: entry.media.clone().unwrap_or_default(),
                 });
             }
