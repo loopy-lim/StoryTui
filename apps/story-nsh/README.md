@@ -23,7 +23,9 @@ nsh run apps/story-nsh                 # dev host with hot reload
 nsh run apps/story-nsh --target tui    # NSH terminal host; no system file picker
 nsh run apps/story-nsh --target ios    # simulator (needs macOS)
 nsh run apps/story-nsh --target android
-nsh package apps/story-nsh --target android   # installable APK
+# ARM64 tablet: point ANDROID_NDK_HOME at the installed NDK. QuickJS needs libclang.
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android26 --sysroot=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+nsh package apps/story-nsh --target android --abi arm64-v8a
 ```
 
 Data lives under the platform's app-data directory (`STORYTUI_HOME`
