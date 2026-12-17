@@ -5743,6 +5743,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "include_dir",
+ "jsonwebtoken",
  "mlua",
  "nsh-base",
  "nsh-core",

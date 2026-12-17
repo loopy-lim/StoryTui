@@ -1,5 +1,5 @@
 mod bridge;
-mod chatgpt;
+pub mod chatgpt;
 mod dirs;
 mod extensions;
 mod images;

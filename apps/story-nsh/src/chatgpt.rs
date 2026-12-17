@@ -2,7 +2,7 @@
 //! settings screen shows, the browser sign-in flow, and the token source the
 //! Responses provider polls.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use nsh_core::prelude::*;
 use serde::Serialize;
@@ -47,6 +47,11 @@ fn connected(credentials: &ChatgptCredentials) -> Connection {
     }
 }
 
+#[doc(hidden)]
+pub fn client_path_for_tests() -> PathBuf {
+    crate::dirs::chatgpt_client_path()
+}
+
 pub fn credentials() -> Option<ChatgptCredentials> {
     ChatgptCredentials::load(&crate::dirs::chatgpt_auth_path())
 }
@@ -72,7 +77,18 @@ pub fn sign_out() -> Result<(), String> {
 
 /// Runs the browser sign-in end to end, reporting progress on `view`.
 pub async fn sign_in(view: Signal<Connection>) {
-    let outcome = run_sign_in(&view).await;
+    sign_in_with(&ChatgptOAuthEndpoints::default(), move |connection| {
+        view.set(connection);
+    })
+    .await;
+}
+
+/// Binds the loopback callback, hands the authorize URL to `progress`, waits
+/// for the browser, then registers the client and stores the credentials.
+/// Every step reports through `progress`; the last report is `connected` or
+/// `error`.
+pub async fn sign_in_with(endpoints: &ChatgptOAuthEndpoints, progress: impl Fn(Connection) + Sync) {
+    let outcome = run_sign_in(endpoints, &progress).await;
     let next = match outcome {
         Ok(credentials) => connected(&credentials),
         Err(error) => Connection {
@@ -81,10 +97,13 @@ pub async fn sign_in(view: Signal<Connection>) {
             ..Default::default()
         },
     };
-    view.set(next);
+    progress(next);
 }
 
-async fn run_sign_in(view: &Signal<Connection>) -> Result<ChatgptCredentials, String> {
+async fn run_sign_in(
+    endpoints: &ChatgptOAuthEndpoints,
+    progress: &(impl Fn(Connection) + Sync),
+) -> Result<ChatgptCredentials, String> {
     let host_id = load_or_create_host_id(&crate::dirs::chatgpt_host_path())
         .map_err(|e| format!("기기 ID를 저장하지 못했어요: {e}"))?;
     let saved = ChatgptRegistration::load(&crate::dirs::chatgpt_client_path());
@@ -93,13 +112,8 @@ async fn run_sign_in(view: &Signal<Connection>) -> Result<ChatgptCredentials, St
         .await
         .map_err(|e| format!("로그인 응답을 기다릴 수 없어요: {e}"))?;
     let pending = PendingAuth::new(port);
-    let url = pending.authorize_url(
-        &host_id,
-        saved.as_ref(),
-        previous.as_ref(),
-        &ChatgptOAuthEndpoints::default(),
-    );
-    view.set(Connection {
+    let url = pending.authorize_url(&host_id, saved.as_ref(), previous.as_ref(), endpoints);
+    progress(Connection {
         status: Status::Pending,
         url: Some(url),
         ..Default::default()
@@ -116,7 +130,7 @@ async fn run_sign_in(view: &Signal<Connection>) -> Result<ChatgptCredentials, St
         &pending,
         &callback,
         &registration,
-        &ChatgptOAuthEndpoints::default(),
+        endpoints,
         &reqwest::Client::new(),
     )
     .await

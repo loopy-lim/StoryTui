@@ -44,5 +44,6 @@ nsh-extra = { version = "0.10.0", features = ["share"] }
 [dev-dependencies]
 story-nsh = { path = ".", features = ["reference-ui"] }
 wiremock.workspace = true
+jsonwebtoken = "9"
 nsh-engine = "0.10.0"
 nsh-testing = { version = "0.10.0", features = ["live"] }
