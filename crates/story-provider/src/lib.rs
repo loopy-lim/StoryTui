@@ -23,7 +23,7 @@ pub mod recovery;
 pub mod responses;
 pub mod sse;
 
-pub use antigravity::{AntigravityConfig, AntigravityProvider};
+pub use antigravity::{AntigravityConfig, AntigravityProvider, list_models as antigravity_models};
 pub use builtin::{
     BUILTIN_BASE_URL, BUILTIN_DEFAULT_MODEL, BUILTIN_MODELS, BUILTIN_PROVIDER_ID,
     BuiltinStoryProvider, builtin_provider_config, is_builtin_config,

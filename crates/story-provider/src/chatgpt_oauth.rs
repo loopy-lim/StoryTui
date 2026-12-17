@@ -717,9 +717,12 @@ async fn read_body(response: reqwest::Response, what: &str) -> Result<String, OA
 }
 
 /// Supplies a valid bearer token to the Responses API, refreshing and
-/// persisting (owner-only) when the cached one is within the skew window.
+/// persisting (owner-only) when the cached one is within the skew window or
+/// was just handed out (the provider only asks twice for one request after a
+/// 401, so the second ask means the server rejected it).
 pub struct TokenSource {
     credentials: tokio::sync::Mutex<Credentials>,
+    handed_out: tokio::sync::Mutex<Option<String>>,
     path: PathBuf,
     endpoints: OAuthEndpoints,
     http: reqwest::Client,
@@ -734,6 +737,7 @@ impl TokenSource {
     ) -> Self {
         Self {
             credentials: tokio::sync::Mutex::new(credentials),
+            handed_out: tokio::sync::Mutex::new(None),
             path,
             endpoints,
             http,
@@ -742,7 +746,11 @@ impl TokenSource {
 
     pub async fn access_token(&self) -> Result<String, OAuthError> {
         let mut guard = self.credentials.lock().await;
-        if guard.expires_within(unix_now(), EXPIRY_SKEW_S) {
+        let rejected = {
+            let handed_out = self.handed_out.lock().await;
+            handed_out.as_deref() == Some(guard.access_token.as_str())
+        };
+        if rejected || guard.expires_within(unix_now(), EXPIRY_SKEW_S) {
             let mut refreshed = guard.clone();
             refresh(&mut refreshed, &self.endpoints, &self.http).await?;
             if let Err(error) = refreshed.save(&self.path) {
@@ -750,11 +758,21 @@ impl TokenSource {
             }
             *guard = refreshed;
         }
+        *self.handed_out.lock().await = Some(guard.access_token.clone());
         Ok(guard.access_token.clone())
     }
 
     pub async fn snapshot(&self) -> Credentials {
         self.credentials.lock().await.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::responses::AccessTokenSource for TokenSource {
+    async fn access_token(&self) -> Result<String, story_model::ProviderError> {
+        TokenSource::access_token(self)
+            .await
+            .map_err(|e| story_model::ProviderError::Unavailable(e.to_string()))
     }
 }
 

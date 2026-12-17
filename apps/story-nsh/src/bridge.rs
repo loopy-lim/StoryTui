@@ -27,6 +27,7 @@ struct Bridge {
     slots: Signal<Vec<String>>,
     models: Signal<Vec<String>>,
     artwork: Signal<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
+    chatgpt: Signal<crate::chatgpt::Connection>,
 }
 
 /// Keeps the Rust story session alive independently of mounted TSX screens.
@@ -41,6 +42,7 @@ pub fn Backend(props: BackendProps, cx: Scope<BackendEvent>) -> impl IntoElement
         slots: signal(Vec::new()),
         models: signal(Vec::new()),
         artwork: signal(Default::default()),
+        chatgpt: signal(crate::chatgpt::current()),
     };
     spawn(async move { store.refresh_packs() });
     effect(move || {
@@ -187,7 +189,9 @@ impl Bridge {
         settings.layouts.clear();
         let mut ui = json!(settings);
         ui["sort"] = json!(index.sort);
-        ui["tools"] = json!({"models":self.models.get(),"modules":modules,"play":play,"assets":assets,"imageStatus":s.image_status.get(),"generating":s.image_job.get().is_some(),"backup":preview,"transfer":s.transfer.status.get(),"slots":self.slots.get(),"inventory":inventory,"journal":s.journal()});
+        ui["engines"] = json!(crate::settings::MODES);
+        ui["serverPresets"] = json!(crate::settings::server_presets());
+        ui["tools"] = json!({"models":self.models.get(),"modules":modules,"play":play,"assets":assets,"imageStatus":s.image_status.get(),"generating":s.image_job.get().is_some(),"backup":preview,"transfer":s.transfer.status.get(),"slots":self.slots.get(),"chatgpt":self.chatgpt.get(),"inventory":inventory,"journal":s.journal()});
         json!({"packs":entries,"first":first,"loading":s.loading_packs()||s.opening(),"layout":layout,"roomOnly":room_only,"story":story,"notice":notice,"greetings":s.greeting_prompt().then(||s.greetings.get()),"newRoom":s.library.new_room.get(),"settings":ui})
     }
     fn dispatch(self, cmd: &Value) -> Result<(), String> {
@@ -387,14 +391,21 @@ impl Bridge {
                 settings.load_profile(&profile);
                 s.apply_settings(settings)
             }
+            "chatgptLogin" => {
+                let view = self.chatgpt;
+                spawn(async move { crate::chatgpt::sign_in(view).await });
+            }
+            "chatgptLogout" => {
+                crate::chatgpt::sign_out()?;
+                self.chatgpt.set(crate::chatgpt::current());
+            }
             "models" => {
                 let settings = s.settings();
-                let config = crate::settings::provider_config(&settings);
-                let provider = crate::settings::build_provider(&config)?;
+                let listing = crate::settings::list_models(&settings)?;
                 s.spawn_session(async move {
-                    match provider.list_models().await {
+                    match listing.await {
                         Ok(models) => self.models.set(models),
-                        Err(_) => self.feedback.set("모델 목록을 가져오지 못했어요.".into()),
+                        Err(message) => self.feedback.set(message),
                     }
                 });
             }
@@ -408,6 +419,8 @@ impl Bridge {
                     "model",
                     "auxiliary_model",
                     "auxiliary_url",
+                    "chatgpt_model",
+                    "antigravity_model",
                     "temperature",
                     "sampling",
                     "images",

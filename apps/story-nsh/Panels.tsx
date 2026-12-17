@@ -1,4 +1,13 @@
-import { Image, Scroll, Text, View, signal, windowSize } from "nsh";
+import {
+  Image,
+  Scroll,
+  Text,
+  View,
+  effect,
+  openUrl,
+  signal,
+  windowSize,
+} from "nsh";
 import { select, PreferenceNav, PreferenceTitle } from "./Preferences";
 import { FolioStatusRow } from "./StoryShared";
 import { Button, Input } from "nsh/base";
@@ -159,11 +168,106 @@ function Appearance(p: Props) {
     </View>
   );
 }
+type Engine = "builtin" | "server" | "chatgpt" | "antigravity";
+type ChatgptView = {
+  status: "none" | "pending" | "connected" | "error";
+  email?: string | null;
+  sharing: boolean;
+  url?: string | null;
+  error?: string | null;
+};
+function modelList(
+  p: Props,
+  chosen: () => string,
+  choose: (model: string) => void,
+) {
+  return (
+    <If when={p.state().settings.tools.models?.length}>
+      <View class="gap-1">
+        <Each of={p.state().settings.tools.models}>
+          {(m) => (
+            <Button
+              accessibilityLabel={`모델 ${String(m())}`}
+              selected={chosen() === m()}
+              class="items-start px-4 py-3"
+              classList={{ "border-l-2 border-primary": chosen() === m() }}
+              onPress={() => choose(String(m()))}
+            >
+              <Text
+                class={
+                  chosen() === m()
+                    ? "text-primary font-medium text-base"
+                    : "text-muted-foreground text-base"
+                }
+              >
+                {String(m())}
+              </Text>
+            </Button>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
+}
+function ChatgptConnection(p: Props) {
+  const view = () => p.state().settings.tools.chatgpt as ChatgptView;
+  let opened = "";
+  effect(() => {
+    const url = view().url;
+    if (url && url !== opened) {
+      opened = url;
+      openUrl(url).catch(() => {});
+    }
+  });
+  return (
+    <View class="gap-3">
+      <If when={view().status === "none"}>
+        {hint(
+          "브라우저에서 ChatGPT 계정으로 로그인하고 'Use your ChatGPT plan'을 허용하세요. Plus·Pro·Business 요금제의 Codex 사용량 안에서 이야기를 생성해요.",
+        )}
+        {action("ChatGPT로 계속하기", () => p.send("chatgptLogin"), true)}
+      </If>
+      <If when={view().status === "pending"}>
+        <Text class="text-foreground text-base">
+          브라우저에서 로그인을 완료하면 앱으로 돌아와요.
+        </Text>
+        {action("브라우저가 열리지 않았나요? 로그인 링크 다시 열기", () =>
+          openUrl(view().url ?? "").catch(() => {}),
+        )}
+      </If>
+      <If when={view().status === "connected"}>
+        <Text class="text-foreground font-medium text-base">
+          {view().email ?? "ChatGPT 계정"}
+        </Text>
+        {hint(
+          view().sharing
+            ? "ChatGPT 플랜 사용이 허용되었어요."
+            : "계정은 연결되었지만 플랜 사용이 꺼져 있어요. 연결을 해제한 뒤 다시 로그인해 허용하세요.",
+        )}
+        {action("ChatGPT 사용량 관리", () =>
+          openUrl("https://chatgpt.com/#settings/Usage").catch(() => {}),
+        )}
+        {action("연결 해제", () => p.send("chatgptLogout"))}
+      </If>
+      <If when={view().status === "error"}>
+        <Text class="text-foreground text-base">{view().error}</Text>
+        {action("다시 시도", () => p.send("chatgptLogin"), true)}
+      </If>
+    </View>
+  );
+}
 function Settings(p: Props) {
   const s = JSON.parse(JSON.stringify(p.state().settings));
+  const engines = (p.state().settings.engines ?? []) as [Engine, string][];
+  const presets = (p.state().settings.serverPresets ?? []) as [
+    string,
+    string,
+  ][];
   const more = signal(false),
     images = signal(false),
-    server = signal(s.mode === "server");
+    engine = signal<Engine>(s.mode);
+  const chatgptModel = signal(String(s.chatgpt_model ?? "")),
+    antigravityModel = signal(String(s.antigravity_model ?? ""));
   let profile = "";
   const text = (obj: any, key: string, label: string) =>
     field(label, String(obj[key] ?? ""), (v) => (obj[key] = v));
@@ -175,20 +279,25 @@ function Settings(p: Props) {
   };
   return (
     <View class="gap-4">
-      {select(
+      {select<Engine>(
         "이야기 엔진",
-        [
-          ["builtin", "오프라인 내장 엔진"],
-          ["server", "OpenAI 호환 서버"],
-        ],
+        engines,
         s.mode,
         (x) => {
           s.mode = x;
-          server.set(x === "server");
+          engine.set(x);
         },
       )}
-      <If when={server()}>
+      <If when={engine() === "server"}>
         <View class="gap-3">
+          {select(
+            "서버 프리셋",
+            [...presets, ["", "직접 입력"]],
+            s.base_url,
+            (v) => {
+              if (v) s.base_url = v;
+            },
+          )}
           {text(s, "base_url", "서버 주소")}
           {text(s, "model", "모델 ID")}
           {field("API 키 · 선택", "", (v) => (s.mainKey = v), true)}
@@ -197,6 +306,33 @@ function Settings(p: Props) {
           <Each of={p.state().settings.tools.models}>
             {(m) => <Text class="text-foreground">{String(m())}</Text>}
           </Each>
+        </View>
+      </If>
+      <If when={engine() === "chatgpt"}>
+        <View class="gap-3">
+          <ChatgptConnection {...p} />
+          {action("ChatGPT 모델 목록 불러오기", () => p.send("models", "chatgpt"))}
+          {modelList(p, chatgptModel, (m) => {
+            chatgptModel.set(m);
+            s.chatgpt_model = m;
+          })}
+          {hint(
+            "온도·Top P·최대 토큰은 이 연결에서 서버가 정하므로 보내지 않아요.",
+          )}
+        </View>
+      </If>
+      <If when={engine() === "antigravity"}>
+        <View class="gap-3">
+          {hint(
+            "설치된 Antigravity CLI(`agy`)를 헤드리스 모드로 불러내 한 턴을 집필해요. 데스크톱에서만 작동하고, 먼저 터미널에서 `agy`로 로그인해야 해요. 도구 없이 글만 쓰도록 빈 폴더에서 실행해요.",
+          )}
+          {action("Antigravity 모델 목록 불러오기", () =>
+            p.send("models", "antigravity"),
+          )}
+          {modelList(p, antigravityModel, (m) => {
+            antigravityModel.set(m);
+            s.antigravity_model = m;
+          })}
         </View>
       </If>
       {select(

@@ -109,6 +109,20 @@ pub fn library_index_path() -> PathBuf {
     data_root().join("library.json")
 }
 
+/// Sign in with ChatGPT files: the host id, the issued client registration
+/// and the credentials, all owner-only.
+pub fn chatgpt_host_path() -> PathBuf {
+    data_root().join("chatgpt").join("chatgpt-host.json")
+}
+
+pub fn chatgpt_client_path() -> PathBuf {
+    data_root().join("chatgpt").join("chatgpt-client.json")
+}
+
+pub fn chatgpt_auth_path() -> PathBuf {
+    data_root().join("chatgpt").join("chatgpt-auth.json")
+}
+
 /// Extract the bundled starter pack when no copy exists yet.
 pub fn ensure_starter_pack() {
     let target = stories_dir().join("rainy-reunion");

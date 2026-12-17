@@ -6,11 +6,33 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use story_provider::{
-    BuiltinStoryProvider, LlmProvider, OpenAiCompatibleProvider, ProviderConfig,
+    AntigravityConfig, AntigravityProvider, BuiltinStoryProvider, LlmProvider,
+    OpenAiCompatibleProvider, ProviderConfig, ResponsesApiProvider, ResponsesConfig,
     builtin_provider_config, is_builtin_config,
 };
 
 use crate::dirs;
+
+/// The public Responses API root the ChatGPT plan-usage route is served from.
+pub const CHATGPT_API_BASE_URL: &str = "https://api.openai.com/v1";
+/// The engine modes offered in settings.
+pub const MODES: [(&str, &str); 4] = [
+    ("builtin", "오프라인 내장 엔진"),
+    ("server", "OpenAI 호환 서버"),
+    ("chatgpt", "ChatGPT 구독"),
+    ("antigravity", "Antigravity CLI · 데스크톱"),
+];
+
+/// Ready-made server addresses for the OpenAI-compatible mode.
+pub fn server_presets() -> [(&'static str, &'static str); 5] {
+    [
+        ("https://api.openai.com/v1", "OpenAI"),
+        ("https://api.z.ai/api/paas/v4", "Z.ai GLM"),
+        ("http://127.0.0.1:11434/v1", "Ollama"),
+        ("http://127.0.0.1:1234/v1", "LM Studio"),
+        ("https://openrouter.ai/api/v1", "OpenRouter"),
+    ]
+}
 
 /// The temperature presets offered in settings (the value is stored, the
 /// label is derived).
@@ -77,6 +99,10 @@ pub struct ModelProfile {
     model: String,
     auxiliary_url: String,
     auxiliary_model: String,
+    #[serde(default)]
+    chatgpt_model: String,
+    #[serde(default)]
+    antigravity_model: String,
     models: story_runtime::StageModels,
     pipeline: Pipeline,
     temperature: f32,
@@ -112,7 +138,8 @@ pub fn permits_api_key(endpoint: &str) -> bool {
 pub struct Settings {
     #[serde(default)]
     pub extensions: crate::extensions::Extensions,
-    /// `"builtin"` (offline built-in engine) or `"server"` (OpenAI-compatible).
+    /// `builtin` (offline engine), `server` (OpenAI-compatible), `chatgpt`
+    /// (Sign in with ChatGPT → Responses API) or `antigravity` (headless CLI).
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default)]
@@ -127,6 +154,12 @@ pub struct Settings {
     pub auxiliary_model: String,
     #[serde(default)]
     pub auxiliary_url: String,
+    /// Responses API model slug for `chatgpt` mode.
+    #[serde(default)]
+    pub chatgpt_model: String,
+    /// `agy models` slug for `antigravity` mode.
+    #[serde(default)]
+    pub antigravity_model: String,
     #[serde(default)]
     pub images: crate::images::ImageSettings,
     #[serde(default)]
@@ -188,7 +221,7 @@ impl Settings {
             if let Some(profile) = profile {
                 current.load_profile(profile);
             }
-            if !matches!(current.mode.as_str(), "builtin" | "server")
+            if !MODES.iter().any(|(id, _)| *id == current.mode)
                 || [
                     &current.base_url,
                     &current.auxiliary_url,
@@ -224,6 +257,8 @@ impl Settings {
             model: self.model.clone(),
             auxiliary_url: self.auxiliary_url.clone(),
             auxiliary_model: self.auxiliary_model.clone(),
+            chatgpt_model: self.chatgpt_model.clone(),
+            antigravity_model: self.antigravity_model.clone(),
             models: self.models.clone(),
             pipeline: self.pipeline,
             temperature: self.temperature,
@@ -239,6 +274,8 @@ impl Settings {
         self.model = profile.model.clone();
         self.auxiliary_url = profile.auxiliary_url.clone();
         self.auxiliary_model = profile.auxiliary_model.clone();
+        self.chatgpt_model = profile.chatgpt_model.clone();
+        self.antigravity_model = profile.antigravity_model.clone();
         self.models = profile.models.clone();
         self.pipeline = profile.pipeline;
         self.temperature = profile.temperature;
@@ -246,22 +283,33 @@ impl Settings {
         self.images = profile.images.clone();
     }
 
-    pub fn active_models(&self) -> story_runtime::StageModels {
-        if self.mode == "server" {
-            let mut models = self.models.clone();
-            for role in [
-                &mut models.director,
-                &mut models.choice,
-                &mut models.translator,
-            ] {
-                if role.trim().is_empty() {
-                    *role = self.auxiliary_model.trim().to_owned();
-                }
-            }
-            models
-        } else {
-            Default::default()
+    /// The model the main writer uses in the active mode.
+    pub fn engine_model(&self) -> String {
+        match self.mode.as_str() {
+            "chatgpt" => self.chatgpt_model.trim().to_owned(),
+            "antigravity" => self.antigravity_model.trim().to_owned(),
+            _ => self.model.trim().to_owned(),
         }
+    }
+
+    pub fn active_models(&self) -> story_runtime::StageModels {
+        let supporting = match self.mode.as_str() {
+            "server" => self.auxiliary_model.trim().to_owned(),
+            // Subscription routes serve every role from the same account.
+            "chatgpt" | "antigravity" => self.engine_model(),
+            _ => return Default::default(),
+        };
+        let mut models = self.models.clone();
+        for role in [
+            &mut models.director,
+            &mut models.choice,
+            &mut models.translator,
+        ] {
+            if role.trim().is_empty() {
+                *role = supporting.clone();
+            }
+        }
+        models
     }
 
     pub fn active_pipeline(&self) -> Pipeline {
@@ -271,6 +319,43 @@ impl Settings {
             self.pipeline
         }
     }
+}
+
+#[test]
+fn subscription_modes_serve_every_role_from_one_model() {
+    let mut settings: Settings = serde_json::from_str(
+        r#"{"mode":"chatgpt","chatgpt_model":"gpt-x","auxiliary_model":"helper"}"#,
+    )
+    .unwrap();
+    let roles = settings.active_models();
+    assert_eq!(roles.director, "gpt-x");
+    assert_eq!(roles.choice, "gpt-x");
+    assert_eq!(roles.translator, "gpt-x");
+    let config = provider_config(&settings);
+    assert_eq!(config.name, "chatgpt");
+    assert_eq!(config.base_url, CHATGPT_API_BASE_URL);
+    assert_eq!(config.model, "gpt-x");
+    assert_eq!(config.translation_model.as_deref(), Some("gpt-x"));
+    settings.mode = "antigravity".into();
+    settings.antigravity_model = "gemini-4-hydrogen-high".into();
+    assert_eq!(settings.engine_model(), "gemini-4-hydrogen-high");
+    assert_eq!(
+        settings.active_models().translator,
+        "gemini-4-hydrogen-high"
+    );
+    settings.mode = "builtin".into();
+    assert_eq!(
+        settings.active_models(),
+        story_runtime::StageModels::default()
+    );
+    assert!(settings.validate_transfer().is_ok());
+    settings.mode = "unknown".into();
+    assert!(settings.validate_transfer().is_err());
+    let old: Settings = serde_json::from_str(r#"{"mode":"server","profiles":[{"name":"p","mode":"server","base_url":"https://x/v1","model":"m","auxiliary_url":"","auxiliary_model":"","models":{"director":"","writer":"","choice":"","translator":""},"pipeline":"single","temperature":0.8,"sampling":{"top_p":0.9,"max_tokens":10,"stream":true},"images":{"webui":false,"base_url":"","model":"","size":""}}]}"#).unwrap();
+    assert!(
+        old.validate_transfer().is_ok(),
+        "profiles saved before the new fields still load"
+    );
 }
 
 #[test]
@@ -321,6 +406,8 @@ impl Default for Settings {
             model: String::new(),
             auxiliary_model: String::new(),
             auxiliary_url: String::new(),
+            chatgpt_model: String::new(),
+            antigravity_model: String::new(),
             images: Default::default(),
             profiles: Vec::new(),
             main_key: Default::default(),
@@ -381,12 +468,31 @@ pub fn save(settings: &Settings) -> Result<(), String> {
         .map_err(|e| format!("설정을 저장하지 못했습니다: {e}"))
 }
 
-/// Resolve settings into a ready [`ProviderConfig`].
+/// Resolve settings into the sampling/transport view of the active engine.
+/// For the subscription routes this only carries the model and the sampling
+/// fields the session stores; their providers take their own configs.
 pub fn provider_config(settings: &Settings) -> ProviderConfig {
     if settings.mode == "builtin" {
         let mut config = builtin_provider_config();
         config.temperature = settings.temperature;
         config
+    } else if matches!(settings.mode.as_str(), "chatgpt" | "antigravity") {
+        ProviderConfig {
+            name: settings.mode.clone(),
+            base_url: if settings.mode == "chatgpt" {
+                CHATGPT_API_BASE_URL.to_string()
+            } else {
+                builtin_base_url()
+            },
+            model: settings.engine_model(),
+            translation_model: Some(settings.active_models().translator)
+                .filter(|model| !model.is_empty()),
+            temperature: settings.temperature,
+            top_p: settings.sampling.top_p,
+            max_tokens: settings.sampling.max_tokens,
+            stream_turns: settings.sampling.stream,
+            ..ProviderConfig::default()
+        }
     } else {
         ProviderConfig {
             name: "server".to_string(),
@@ -426,6 +532,101 @@ pub fn build_auxiliary(
     (settings.mode == "server" && !settings.auxiliary_url.trim().is_empty())
         .then(|| build_provider(&auxiliary_config(settings)))
         .transpose()
+}
+
+/// Build the provider for whatever engine mode the settings select.
+pub fn build_engine(settings: &Settings) -> Result<std::sync::Arc<dyn LlmProvider>, String> {
+    match settings.mode.as_str() {
+        "chatgpt" => {
+            let credentials = crate::chatgpt::credentials().ok_or_else(|| {
+                "ChatGPT에 로그인하지 않았어요. 설정에서 'ChatGPT로 계속하기'를 눌러주세요."
+                    .to_owned()
+            })?;
+            if !credentials.sharing_enabled() {
+                return Err(
+                    "ChatGPT 플랜 사용이 꺼져 있어요. ChatGPT 설정의 사용량에서 이 앱의 플랜 사용을 허용하세요.".into(),
+                );
+            }
+            if settings.chatgpt_model.trim().is_empty() {
+                return Err(
+                    "ChatGPT 모델을 선택하세요. 모델 목록을 불러온 뒤 하나 고르세요.".into(),
+                );
+            }
+            let config = ResponsesConfig {
+                base_url: CHATGPT_API_BASE_URL.to_string(),
+                model: settings.chatgpt_model.trim().to_owned(),
+                translation_model: translation_model(settings),
+                ..ResponsesConfig::default()
+            };
+            ResponsesApiProvider::new(
+                config,
+                std::sync::Arc::new(crate::chatgpt::token_source(credentials)),
+            )
+            .map(|provider| std::sync::Arc::new(provider) as std::sync::Arc<dyn LlmProvider>)
+            .map_err(|e| e.to_string())
+        }
+        "antigravity" => {
+            if settings.antigravity_model.trim().is_empty() {
+                return Err(
+                    "Antigravity 모델을 선택하세요. 모델 목록을 불러온 뒤 하나 고르세요.".into(),
+                );
+            }
+            AntigravityProvider::new(AntigravityConfig {
+                model: settings.antigravity_model.trim().to_owned(),
+                translation_model: translation_model(settings),
+                ..AntigravityConfig::default()
+            })
+            .map(|provider| std::sync::Arc::new(provider) as std::sync::Arc<dyn LlmProvider>)
+            .map_err(|e| e.to_string())
+        }
+        _ => build_provider(&provider_config(settings)),
+    }
+}
+
+type ModelListing =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send>>;
+
+/// Lists the models the active engine can serve, before any is selected.
+pub fn list_models(settings: &Settings) -> Result<ModelListing, String> {
+    if settings.mode == "antigravity" {
+        let program = AntigravityConfig::default().program;
+        return Ok(Box::pin(async move {
+            story_provider::antigravity_models(program)
+                .await
+                .map_err(|e| antigravity_hint(e.to_string()))
+        }));
+    }
+    let provider = if settings.mode == "chatgpt" {
+        let credentials = crate::chatgpt::credentials().ok_or_else(|| {
+            "ChatGPT에 로그인하지 않았어요. 설정에서 'ChatGPT로 계속하기'를 눌러주세요.".to_owned()
+        })?;
+        ResponsesApiProvider::new(
+            ResponsesConfig::default(),
+            std::sync::Arc::new(crate::chatgpt::token_source(credentials)),
+        )
+        .map(|provider| std::sync::Arc::new(provider) as std::sync::Arc<dyn LlmProvider>)
+        .map_err(|e| e.to_string())?
+    } else {
+        build_provider(&provider_config(settings))?
+    };
+    Ok(Box::pin(async move {
+        provider.list_models().await.map_err(|e| e.to_string())
+    }))
+}
+
+/// The CLI is desktop-only; say so instead of showing a spawn failure.
+fn antigravity_hint(error: String) -> String {
+    if error.contains("failed to spawn") {
+        "이 기기에서 `agy` CLI를 찾지 못했어요. Antigravity 엔진은 CLI가 설치된 데스크톱에서만 작동해요.".into()
+    } else if error.contains("auth") {
+        "Antigravity CLI에 로그인하지 않았어요. 터미널에서 `agy`를 실행해 로그인하세요.".into()
+    } else {
+        error
+    }
+}
+
+fn translation_model(settings: &Settings) -> Option<String> {
+    Some(settings.active_models().translator).filter(|model| !model.is_empty())
 }
 
 /// Build the provider the session will call.

@@ -20,3 +20,7 @@
 /.nsh/
 apps/story-nsh/.nsh/
 apps/story-nsh/target/
+
+# `nsh test` runs the app from this checkout with the repo as its data root
+/settings.json
+/library.json

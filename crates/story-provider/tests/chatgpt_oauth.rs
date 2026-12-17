@@ -403,8 +403,16 @@ async fn token_source_refreshes_once_persists_and_reuses_the_cached_token() {
         oauth.endpoints(),
         reqwest::Client::new(),
     );
-    assert_eq!(source.access_token().await.unwrap(), "at-2");
-    assert_eq!(source.access_token().await.unwrap(), "at-2");
+    use story_provider::responses::AccessTokenSource;
+    assert_eq!(
+        AccessTokenSource::access_token(&source).await.unwrap(),
+        "at-2"
+    );
+    assert_eq!(
+        source.snapshot().await.access_token,
+        "at-2",
+        "a fresh cached token is reused across requests"
+    );
     let stored = Credentials::load(&path).unwrap();
     assert_eq!(stored.access_token, "at-2");
     assert_eq!(stored.refresh_token, "rt-2");
@@ -414,6 +422,20 @@ async fn token_source_refreshes_once_persists_and_reuses_the_cached_token() {
         requests.len(),
         1,
         "a refresh without id_token must not re-validate identity"
+    );
+    oauth.server.verify().await;
+    oauth
+        .mock_token(
+            json!({"access_token": "at-3", "expires_in": 3600, "scope": GRANTED}),
+            200,
+            &["grant_type=refresh_token", "refresh_token=rt-2"],
+            1,
+        )
+        .await;
+    assert_eq!(
+        AccessTokenSource::access_token(&source).await.unwrap(),
+        "at-3",
+        "the provider asking again within one request means the token was rejected"
     );
     oauth.server.verify().await;
 }

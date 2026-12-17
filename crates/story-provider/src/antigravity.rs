@@ -113,29 +113,7 @@ impl AntigravityProvider {
     }
 
     async fn run_models_command(&self) -> Result<std::process::Output, ProviderError> {
-        let mut cmd = Command::new(&self.config.program);
-        cmd.arg("models")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let child = spawn_with_retry(&mut cmd).await.map_err(|err| {
-            ProviderError::Unavailable(format!(
-                "antigravity: failed to spawn `{}`: {err}",
-                self.config.program
-            ))
-        })?;
-        tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| ProviderError::Timeout {
-                ms: PROBE_TIMEOUT.as_millis() as u64,
-            })?
-            .map_err(|err| {
-                ProviderError::Unavailable(format!(
-                    "antigravity: failed to run `{}` models: {err}",
-                    self.config.program
-                ))
-            })
+        run_models_command(&self.config.program).await
     }
 
     async fn execute_headless(
@@ -428,18 +406,7 @@ impl crate::provider::LlmProvider for AntigravityProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
-        let output = self.run_models_command().await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let detail = if stderr.is_empty() {
-                format!("antigravity: models failed with status {}", output.status)
-            } else {
-                stderr
-            };
-            return Err(ProviderError::Unavailable(detail));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_models_output(&stdout))
+        list_models(self.config.program.clone()).await
     }
 
     async fn health(&self) -> Result<ProviderHealth, ProviderError> {
@@ -748,6 +715,45 @@ fn build_prompt(messages: &[ChatMessage], final_instruction: &str) -> String {
         .collect();
     parts.push(final_instruction.to_string());
     parts.join("\n\n")
+}
+
+/// Runs `<program> models` and returns the slugs, without a configured model.
+pub async fn list_models(program: impl Into<String>) -> Result<Vec<String>, ProviderError> {
+    let program = program.into();
+    let output = run_models_command(&program).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("antigravity: models failed with status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(ProviderError::Unavailable(detail));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_models_output(&stdout))
+}
+
+async fn run_models_command(program: &str) -> Result<std::process::Output, ProviderError> {
+    let mut cmd = Command::new(program);
+    cmd.arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = spawn_with_retry(&mut cmd).await.map_err(|err| {
+        ProviderError::Unavailable(format!("antigravity: failed to spawn `{program}`: {err}"))
+    })?;
+    tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| ProviderError::Timeout {
+            ms: PROBE_TIMEOUT.as_millis() as u64,
+        })?
+        .map_err(|err| {
+            ProviderError::Unavailable(format!(
+                "antigravity: failed to run `{program}` models: {err}"
+            ))
+        })
 }
 
 fn parse_models_output(stdout: &str) -> Vec<String> {

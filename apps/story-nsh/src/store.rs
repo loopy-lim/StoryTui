@@ -264,7 +264,7 @@ impl Store {
     ) -> Result<(), String> {
         let settings = self.settings.get_untracked();
         let config = settings::provider_config(&settings);
-        let provider = settings::build_provider(&config)?;
+        let provider = settings::build_engine(&settings)?;
         let auxiliary = settings::build_auxiliary(&settings)?;
         let pipeline = settings.active_pipeline();
         let start_new = matches!(restored, Ok(None));
@@ -587,7 +587,7 @@ impl Store {
             if session.engine.pending.is_some() {
                 return None; // busy: new settings apply to the next session
             }
-            Some(settings::build_provider(&config).and_then(|provider| {
+            Some(settings::build_engine(&next).and_then(|provider| {
                 session.auxiliary = settings::build_auxiliary(&next)?;
                 session.provider = provider;
                 session.pipeline = pipeline;
