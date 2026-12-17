@@ -19,6 +19,7 @@ pub mod narration_stream;
 pub mod openai_compatible;
 pub mod provider;
 pub mod recovery;
+pub mod responses;
 pub mod sse;
 
 pub use builtin::{
@@ -37,6 +38,7 @@ pub use mock::{MockProvider, MockResponse};
 pub use openai_compatible::{OpenAiCompatibleProvider, is_loopback_base_url};
 pub use provider::LlmProvider;
 pub use recovery::{ParseOutcome, parse_generated_choices, parse_generated_turn};
+pub use responses::{AccessTokenSource, ResponsesApiProvider, ResponsesConfig};
 pub use sse::{SseEvent, SseParser};
 
 // Convenient re-export of the boundary DTOs / error for downstream crates.
