@@ -9,6 +9,7 @@
 //! - recovery parser (W5.3): strict `GeneratedTurn` JSON parse + limited repair.
 //! - [`envelope`] is a stub — the real OpenAI HTTP client lands in W6.
 
+pub mod antigravity;
 pub mod builtin;
 pub mod chatgpt_oauth;
 pub mod config;
@@ -22,6 +23,7 @@ pub mod recovery;
 pub mod responses;
 pub mod sse;
 
+pub use antigravity::{AntigravityConfig, AntigravityProvider};
 pub use builtin::{
     BUILTIN_BASE_URL, BUILTIN_DEFAULT_MODEL, BUILTIN_MODELS, BUILTIN_PROVIDER_ID,
     BuiltinStoryProvider, builtin_provider_config, is_builtin_config,
