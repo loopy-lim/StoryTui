@@ -18,10 +18,8 @@ struct TestDir(PathBuf);
 
 impl TestDir {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "storytui-agy-test-{label}-{}",
-            Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("storytui-agy-test-{label}-{}", Uuid::new_v4()));
         fs::create_dir_all(&path).expect("create test temp dir");
         Self(path)
     }
@@ -242,8 +240,14 @@ printf '%s\n' '{result}'
         .filter(|s| !s.is_empty())
         .collect();
     assert!(!args.contains(&"--dangerously-skip-permissions"));
-    assert!(args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
-    assert!(args.windows(2).any(|w| w == ["--model", "gemini-4-hydrogen-high"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--output-format", "stream-json"])
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--model", "gemini-4-hydrogen-high"])
+    );
     assert!(args.windows(2).any(|w| w == ["--print-timeout", "30s"]));
 
     let prompt_arg = args
@@ -309,10 +313,7 @@ async fn write_stream_emits_agent_response_chunks_in_order_and_ignores_other_ste
         .map(|v| format!("{v}\n"))
         .collect::<Vec<_>>()
         .join("");
-    let script = dir.write_script(
-        "agy",
-        &format!("#!/bin/sh\ncat <<'EOF'\n{ndjson}EOF\n"),
-    );
+    let script = dir.write_script("agy", &format!("#!/bin/sh\ncat <<'EOF'\n{ndjson}EOF\n"));
     let provider =
         AntigravityProvider::new(cfg_for(&script, "gemini-4-hydrogen-high")).expect("provider");
 

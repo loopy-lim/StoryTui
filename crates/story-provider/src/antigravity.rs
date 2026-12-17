@@ -28,7 +28,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_UNBOUNDED_TIMEOUT_S: u64 = 600;
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 const JSON_FINAL_INSTRUCTION: &str = "위 지침에 따라 이번 턴의 결과를 JSON 스키마에 맞춰 JSON 객체 하나로만 출력하세요. 도구를 사용하지 마세요.";
-const PROSE_FINAL_INSTRUCTION: &str = "위 지침에 따라 결과 본문만 출력하세요. 도구를 사용하지 마세요.";
+const PROSE_FINAL_INSTRUCTION: &str =
+    "위 지침에 따라 결과 본문만 출력하세요. 도구를 사용하지 마세요.";
 
 /// Configuration for [`AntigravityProvider`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -204,8 +205,8 @@ impl AntigravityProvider {
         let mut lines = BufReader::new(stdout).lines();
         let mut result_event: Option<AgyResult> = None;
         let mut accumulated_deltas = String::new();
-        let mut narration_extractor = matches!(stream_mode, StreamMode::Narration(_))
-            .then(NarrationStreamExtractor::new);
+        let mut narration_extractor =
+            matches!(stream_mode, StreamMode::Narration(_)).then(NarrationStreamExtractor::new);
 
         loop {
             tokio::select! {
@@ -560,7 +561,10 @@ enum StreamMode<'a> {
     Narration(&'a Sender<WriterEvent>),
 }
 
-async fn kill_child(child: &mut tokio::process::Child, stderr_task: tokio::task::JoinHandle<String>) {
+async fn kill_child(
+    child: &mut tokio::process::Child,
+    stderr_task: tokio::task::JoinHandle<String>,
+) {
     let _ = child.kill().await;
     let _ = child.wait().await;
     stderr_task.abort();
@@ -655,7 +659,9 @@ impl AgyUsage {
         }
         let input = self.input_tokens.unwrap_or(0);
         let output = self.output_tokens.unwrap_or(0);
-        let total = self.total_tokens.unwrap_or_else(|| input.saturating_add(output));
+        let total = self
+            .total_tokens
+            .unwrap_or_else(|| input.saturating_add(output));
         Some(TokenUsage {
             prompt_tokens: u32::try_from(input).unwrap_or(u32::MAX),
             completion_tokens: u32::try_from(output).unwrap_or(u32::MAX),
