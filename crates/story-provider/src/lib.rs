@@ -10,6 +10,7 @@
 //! - [`envelope`] is a stub — the real OpenAI HTTP client lands in W6.
 
 pub mod builtin;
+pub mod chatgpt_oauth;
 pub mod config;
 pub mod envelope;
 pub mod error;
@@ -23,6 +24,13 @@ pub mod sse;
 pub use builtin::{
     BUILTIN_BASE_URL, BUILTIN_DEFAULT_MODEL, BUILTIN_MODELS, BUILTIN_PROVIDER_ID,
     BuiltinStoryProvider, builtin_provider_config, is_builtin_config,
+};
+pub use chatgpt_oauth::{
+    APP_NAME as CHATGPT_APP_NAME, Credentials as ChatgptCredentials, MANAGE_USAGE_URL,
+    OAuthEndpoints as ChatgptOAuthEndpoints, OAuthError, PendingAuth,
+    Registration as ChatgptRegistration, TokenSource as ChatgptTokenSource, bind_callback,
+    exchange_code, load_or_create_host_id, refresh as refresh_chatgpt_credentials,
+    registration_from_callback, validate_id_token, wait_for_callback,
 };
 pub use config::{MaxTokensField, ProviderConfig, StructuredOutputMode};
 pub use mock::{MockProvider, MockResponse};
