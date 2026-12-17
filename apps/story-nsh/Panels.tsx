@@ -1,4 +1,6 @@
-import { Image, Scroll, Text, View, signal } from "nsh";
+import { Image, Scroll, Text, View, signal, windowSize } from "nsh";
+import { select, PreferenceNav, PreferenceTitle } from "./Preferences";
+import { FolioStatusRow } from "./StoryShared";
 import { Button, Input } from "nsh/base";
 import type { Props } from "./state";
 
@@ -16,18 +18,14 @@ const titles: Record<string, string> = {
 function action(label: string, press: () => void, primary = false) {
   return (
     <Button
-      class={
-        primary
-          ? "bg-primary rounded-lg px-4 py-3"
-          : "bg-secondary rounded-lg px-4 py-3"
-      }
+      class="items-start justify-center px-2 py-3 min-h-[46px] hover:bg-muted"
       onPress={press}
     >
       <Text
         class={
           primary
-            ? "text-primary-foreground font-medium"
-            : "text-secondary-foreground"
+            ? "text-primary font-semibold text-base"
+            : "text-foreground text-base"
         }
       >
         {label}
@@ -55,7 +53,7 @@ function field(
     <View class="gap-1">
       <Text class="text-foreground text-sm">{label}</Text>
       <Input
-        class="text-foreground bg-card border border-input rounded-lg px-3 py-2"
+        class="text-foreground text-base border-b border-input py-2"
         style={{ minHeight: multi ? 100 : 40 }}
         multiline={multi}
         masked={secret}
@@ -66,44 +64,6 @@ function field(
           change(e.value);
         }}
       />
-    </View>
-  );
-}
-function select(
-  label: string,
-  items: [unknown, string][],
-  initial: unknown,
-  change: (s: any) => void,
-) {
-  const chosen = signal(initial);
-  return (
-    <View class="gap-2">
-      <Text class="text-muted-foreground text-sm">{label}</Text>
-      <View class="flex-row flex-wrap gap-2">
-        {items.map(([v, l]) => (
-          <Button
-            class={
-              chosen() === v
-                ? "bg-primary px-3 py-2 rounded-lg"
-                : "bg-secondary px-3 py-2 rounded-lg"
-            }
-            onPress={() => {
-              chosen.set(v);
-              change(v);
-            }}
-          >
-            <Text
-              class={
-                chosen() === v
-                  ? "text-primary-foreground"
-                  : "text-secondary-foreground"
-              }
-            >
-              {l}
-            </Text>
-          </Button>
-        ))}
-      </View>
     </View>
   );
 }
@@ -121,9 +81,10 @@ function toggle(label: string, initial: boolean, change: (b: boolean) => void) {
 function Appearance(p: Props) {
   const l = { ...p.state().layout, roomOnly: p.state().roomOnly };
   return (
-    <View class="gap-5">
-      {select(
-        "화면",
+    <View>
+      {hint("기본 화면")}
+      {select<typeof l.mode>(
+        p.state().story ? "읽기 방식" : "시작 화면",
         [
           ["chat", "채팅"],
           ["reader", "소설"],
@@ -132,6 +93,7 @@ function Appearance(p: Props) {
         l.mode,
         (x) => (l.mode = x),
       )}
+      <View class="mt-7">{hint("본문")}</View>
       {select(
         "글꼴",
         [
@@ -172,15 +134,20 @@ function Appearance(p: Props) {
         l.light,
         (x) => (l.light = x),
       )}
-      {select(
-        "적용 범위",
-        [
-          [false, "이 캐릭터 기본값"],
-          [true, "이 대화방만"],
-        ],
-        l.roomOnly,
-        (x) => (l.roomOnly = x),
-      )}
+      <If when={p.state().story}>
+        {select(
+          "적용 범위",
+          [
+            [false, "이 캐릭터 기본값"],
+            [true, "이 대화방만"],
+          ],
+          l.roomOnly,
+          (x) => (l.roomOnly = x),
+        )}
+      </If>
+      <View class="py-5">
+        {hint("대화방에서 따로 지정한 설정이 있으면 먼저 적용합니다.")}
+      </View>
       {action(
         "화면 적용",
         () => {
@@ -503,6 +470,15 @@ function Menu(p: Props) {
   const slots = () => p.state().settings.tools.slots;
   return (
     <View class="gap-3">
+      <If when={p.state().story}>{(s) => <FolioStatusRow story={s()} />}</If>
+      <View class="flex-row flex-wrap gap-2">
+        {action("화면 설정", () => p.panel("appearance"))}
+        {action("진행·모듈", () => p.panel("modules"))}
+        {action("이미지", () => p.panel("gallery"))}
+        <If when={p.state().story?.undo && !p.state().story?.busy}>
+          {action("되돌리기", () => run("undo"))}
+        </If>
+      </View>
       {action("이어쓰기", () => run("continue"))}
       {action("인물끼리 대화", () => run("scene"))}
       {action("다시 쓰기", () => run("retry"))}
@@ -590,6 +566,9 @@ function Editor(p: Props) {
   );
 }
 export function Panels(p: PanelProps) {
+  const category = signal(0);
+  const preferences = () =>
+    p.name() === "settings" || p.name() === "appearance";
   return (
     <View class="bg-background flex-1">
       <View class="flex-row items-center px-4 py-2 border-b border-border">
@@ -598,43 +577,60 @@ export function Panels(p: PanelProps) {
         </Text>
         {action("닫기", () => p.panel(""))}
       </View>
-      <Scroll style={{ flex: 1 }}>
-        <View
-          style={{
-            width: "100%",
-            maxWidth: 640,
-            alignSelf: "center",
-            padding: 18,
-            gap: 12,
-            paddingBottom: 60,
-          }}
-        >
-          <If when={p.name() === "appearance"}>
-            <Appearance {...p} />
-          </If>
-          <If when={p.name() === "settings"}>
-            <Settings {...p} />
-          </If>
-          <If when={p.name() === "menu"}>
-            <Menu {...p} />
-          </If>
-          <If when={p.name() === "modules"}>
-            <Modules {...p} />
-          </If>
-          <If when={p.name() === "gallery"}>
-            <Gallery {...p} />
-          </If>
-          <If when={p.name() === "journal"}>
-            <Journal {...p} />
-          </If>
-          <If when={p.name() === "backup"}>
-            <Backup {...p} />
-          </If>
-          <If when={p.name() === "edit"}>
-            <Editor {...p} />
-          </If>
-        </View>
-      </Scroll>
+      <View
+        class="flex-1 min-h-0"
+        classList={{ "flex-row": windowSize().width >= 760 }}
+      >
+        <If when={preferences()}>
+          <PreferenceNav index={category} change={category.set} />
+        </If>
+        <Scroll style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
+          <View
+            style={{
+              width: "100%",
+              maxWidth: preferences() ? 892 : 700,
+              alignSelf: "center",
+              padding: windowSize().width >= 760 ? 36 : 18,
+              gap: 12,
+              paddingBottom: 60,
+            }}
+          >
+            <If when={preferences()}>
+              <PreferenceTitle index={category()} />
+              <If when={category() === 0}>
+                <Appearance {...p} />
+              </If>
+              <If when={category() === 1}>
+                <Modules {...p} />
+              </If>
+              <If when={category() === 2}>
+                <Settings {...p} />
+              </If>
+              <If when={category() === 3}>
+                <Backup {...p} />
+              </If>
+            </If>
+            <If when={p.name() === "menu"}>
+              <Menu {...p} />
+            </If>
+            <If when={p.name() === "modules"}>
+              <Modules {...p} />
+            </If>
+            <If when={p.name() === "gallery"}>
+              <Gallery {...p} />
+            </If>
+            <If when={p.name() === "journal"}>
+              <Journal {...p} />
+            </If>
+            <If when={p.name() === "backup"}>
+              <Backup {...p} />
+            </If>
+            <If when={p.name() === "edit"}>
+              <Editor {...p} />
+            </If>
+          </View>
+        </Scroll>
+      </View>
     </View>
   );
 }

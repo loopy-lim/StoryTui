@@ -1,6 +1,7 @@
 import { computed, Image, Scroll, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import type { Pack, Story } from "./state";
+import { tablet } from "./tablet";
 import { isTouchPlatform } from "./StoryShared";
 
 export function ConversationSidebar(props: {
@@ -34,11 +35,15 @@ export function ConversationSidebar(props: {
       class={
         props.compactDrawer
           ? "w-full flex-1 bg-muted"
-          : "w-[210px] shrink-0 border-r border-border bg-muted"
+          : "shrink-0 border-r border-border bg-muted"
       }
+      style={props.compactDrawer ? undefined : { width: tablet() ? 320 : 224 }}
     >
-      <View class="w-full gap-1.5 p-3">
-        <View class="flex-row items-center justify-between px-2 py-2">
+      <View class="w-full">
+        <View
+          class="flex-row items-center justify-between px-6 border-b border-border"
+          style={{ minHeight: tablet() ? 76 : 54 }}
+        >
           <Text
             role="header"
             class="text-xl font-bold text-foreground"
@@ -71,9 +76,9 @@ export function ConversationSidebar(props: {
                     props.onSelectPack(pack().id);
                     props.onCloseDrawer?.();
                   }}
-                  class="w-full flex-row items-center gap-2.5 rounded-xl px-2.5 py-2 hover:bg-primary/10 active:bg-primary/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-100"
+                  class="w-full flex-row items-center gap-4 px-5 py-5 hover:bg-primary/10 disabled:opacity-100"
                   classList={{
-                    "bg-card border border-border/60": selected(),
+                    "bg-primary/10 border-l-2 border-primary": selected(),
                   }}
                   style={{ minHeight: rowMinH }}
                 >
@@ -81,8 +86,8 @@ export function ConversationSidebar(props: {
                     when={pack().cover.trim().length > 0}
                     else={
                       <View
-                        class="shrink-0 items-center justify-center rounded-full bg-secondary"
-                        style={{ width: 38, height: 38 }}
+                        class="shrink-0 items-center justify-center bg-card"
+                        style={{ width: 46, height: 56 }}
                       >
                         <Text class="text-sm font-semibold text-secondary-foreground">
                           {initial()}
@@ -93,32 +98,36 @@ export function ConversationSidebar(props: {
                     <Image
                       src={pack().cover}
                       accessibilityLabel={pack().title}
-                      class="shrink-0 rounded-full"
-                      style={{ width: 38, height: 38, objectFit: "cover" }}
+                      class="shrink-0"
+                      style={{ width: 46, height: 56, objectFit: "cover" }}
                     />
                   </If>
 
                   <View class="min-w-0 flex-1 items-start gap-0.5">
                     <Text
-                      class="line-clamp-1 text-sm font-medium text-foreground"
+                      class="line-clamp-1 text-lg font-medium text-foreground"
                       classList={{
                         "font-semibold": selected(),
                         "opacity-55": !selected() && locked(),
                       }}
                     >
-                      {pack().title}
+                      {(selected() && props.story.speaker) || pack().title}
                     </Text>
-                    <If when={pack().author.trim().length > 0 && !selected()}>
-                      <Text
-                        class="line-clamp-1 text-xs text-muted-foreground"
-                      >
-                        {pack().author}
+                    <If
+                      when={
+                        (selected() && !!props.story.speaker) || !!pack().author
+                      }
+                    >
+                      <Text class="line-clamp-1 text-sm text-muted-foreground">
+                        {selected() && props.story.speaker
+                          ? pack().title
+                          : pack().author}
                       </Text>
                     </If>
                   </View>
                 </Button>
 
-                <If when={selected() && pack().rooms.length > 0}>
+                <If when={selected() && pack().rooms.length > 1}>
                   <View class="w-full gap-0.5 pl-4">
                     <Each of={pack().rooms} key={(room) => room.id}>
                       {(room) => {
@@ -131,7 +140,7 @@ export function ConversationSidebar(props: {
                               props.onSelectRoom(pack().id, room().id);
                               props.onCloseDrawer?.();
                             }}
-                            class="w-full flex-row items-center justify-between gap-2 rounded-lg px-2.5 py-2 hover:bg-primary/10 active:bg-primary/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                            class="w-full flex-row items-center justify-between gap-2 px-2.5 py-2 hover:bg-primary/10 active:bg-primary/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                             style={{ minHeight: isTouchPlatform() ? 40 : 34 }}
                           >
                             <Text

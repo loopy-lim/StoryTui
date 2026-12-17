@@ -2,35 +2,15 @@ import { setTheme } from "nsh";
 import type { Layout } from "./state";
 
 export function applyTheme(layout: Layout | null) {
-  const cinema = layout?.mode === "visual_novel",
-    chat = layout?.mode === "chat";
-  const night = layout?.light === -1 || (cinema && layout?.light === 0);
-  const bg = night
-    ? chat
-      ? "#121825"
-      : cinema
-        ? "#0b0d13"
-        : "#191817"
-    : chat
-      ? "#ffffff"
-      : cinema
-        ? "#eeeeef"
-        : "#f4efe6";
-  const fg = night ? "#faf7f1" : chat ? "#202942" : "#28231e";
-  const accent = night
-    ? chat
-      ? "#a7baff"
-      : "#edbd7c"
-    : chat
-      ? "#334ecc"
-      : "#a23821";
-  const sub = night
-    ? chat
-      ? "#1c2639"
-      : "#181b23"
-    : chat
-      ? "#eff2fa"
-      : "#eee7db";
+  const night =
+    layout?.light === -1 ||
+    (layout?.mode === "visual_novel" && layout.light === 0);
+  const paper = !layout || layout.mode === "reader";
+  const bg = night ? "#111419" : paper ? "#f6f5f0" : "#fafbf9";
+  const fg = night ? "#f5f5f3" : paper ? "#292b29" : "#202a2c";
+  const accent = night ? "#d7bba8" : "#255e68";
+  const sub = night ? "#1c2229" : "#edf0ef";
+  const rule = night ? "#34393f" : "#d9ddda";
   const vars = {
     background: bg,
     foreground: fg,
@@ -44,16 +24,14 @@ export function applyTheme(layout: Layout | null) {
     accent: sub,
     "accent-foreground": fg,
     muted: sub,
-    "muted-foreground": night ? "#bdbab6" : chat ? "#596681" : "#6c6259",
+    "muted-foreground": night ? "#b6bbc3" : "#5e6869",
     "surface-subtle": sub,
-    "border-subtle": night ? "#353841" : "#e2ded6",
-    border: night ? "#393c44" : "#d7d4cf",
-    input: night ? "#555865" : "#c6c4c1",
-    destructive: night ? "#ff9385" : "#ac342a",
+    "border-subtle": rule,
+    border: rule,
+    input: night ? "#535960" : "#bcc9ca",
+    destructive: night ? "#ffaaa2" : "#a43b32",
     success: night ? "#84d3b6" : "#22674a",
-    warning: night ? "#efb36f" : "#935417",
+    warning: night ? "#d7b39b" : "#834b3d",
   };
-  setTheme({
-    cssVars: { light: vars, dark: vars, theme: { radius: "0.5rem" } },
-  });
+  setTheme({ cssVars: { light: vars, dark: vars, theme: { radius: "0rem" } } });
 }

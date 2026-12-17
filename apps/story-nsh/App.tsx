@@ -25,6 +25,16 @@ function App() {
         draft.set(story.choices.find((c) => c.id === payload)?.label ?? "");
         return;
       }
+      if (
+        action === "mode" &&
+        (payload === "chat" ||
+          payload === "reader" ||
+          payload === "visual_novel")
+      ) {
+        snapshot.update((s) =>
+          s?.story ? { ...s, layout: { ...s.layout, mode: payload } } : s,
+        );
+      }
       if (action === "back") {
         draft.set("");
         panel.set("");
@@ -32,10 +42,14 @@ function App() {
       request.set(JSON.stringify({ action, payload, serial: ++serial }));
     },
   };
-  const palette = computed(() =>
-    snapshot()?.story ? JSON.stringify(snapshot()?.layout) : "",
+  const palette = computed(
+    () => {
+      const s = snapshot();
+      return s?.story && !panel() ? s.layout : null;
+    },
+    { equals: (a, b) => a?.mode === b?.mode && a?.light === b?.light },
   );
-  effect(() => applyTheme(palette() ? JSON.parse(palette()) : null));
+  effect(() => applyTheme(palette()));
   effect(() => {
     if (panel() === "menu") controller.send("slots");
   });
@@ -53,7 +67,8 @@ function App() {
     <View
       style={{
         flex: 1,
-        backgroundColor: "#faf9f7",
+        backgroundColor:
+          palette()?.mode === "visual_novel" ? "#111419" : "#f6f5f0",
         paddingTop: "env(safe-area-inset-top)",
         paddingBottom: "env(safe-area-inset-bottom)",
         paddingLeft: "env(safe-area-inset-left)",
@@ -74,9 +89,9 @@ function App() {
           <View
             role="button"
             onPress={() => controller.send("dismiss")}
-            style={{ backgroundColor: "#ffedd5", padding: 12 }}
+            class="bg-muted border-b border-border px-5 py-3"
           >
-            <Text style={{ color: "#742d15" }}>{snapshot()?.notice}　×</Text>
+            <Text class="text-foreground">{snapshot()?.notice}　×</Text>
           </View>
         </If>
         <View style={{ flex: 1, display: panel() ? "none" : "flex" }}>

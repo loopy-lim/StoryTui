@@ -201,7 +201,11 @@ impl Extensions {
             .collect()
     }
     pub fn policy(&self, game: &GameState) -> Play {
-        self.play.get(&game.story_id).cloned().unwrap_or_default()
+        self.play
+            .get(&game.story_id)
+            .or_else(|| self.play.get(""))
+            .cloned()
+            .unwrap_or_default()
     }
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.items.len() > 32

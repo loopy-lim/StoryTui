@@ -152,6 +152,7 @@ impl Bridge {
         let room_only = settings.layouts.contains_key(&keys.1);
         let first = !settings.chose_layout;
         let play = s.play();
+        let (_, inventory, panels) = s.state_panel();
         let modules:Vec<_>=settings.extensions.items.iter().map(|item|json!({"name":item.package.module.name,"warnings":item.package.module.warnings,"note":item.note,"script":item.package.ui.script.is_some(),"enabled":item.enabled&&(item.package.ui.script.is_none()||item.permission),"scope":match &item.scope{ModuleScope::Global=>"global",ModuleScope::Story(_)=>"story",ModuleScope::Room(_)=>"room"}})).collect();
         let mut assets = Vec::new();
         let story=s.view().map(|v|{
@@ -175,7 +176,7 @@ impl Bridge {
         }).collect();
         let choices:Vec<_>=s.choice_list().into_iter().map(|c|json!({"id":c.id,"label":c.label,"hint":c.preview.unwrap_or_default(),"risk":if !play.risk||c.id.starts_with("fixed:"){""}else{match c.risk{story_model::RiskLevel::Safe=>"안전",story_model::RiskLevel::Low=>"낮음",story_model::RiskLevel::Medium=>"보통",_=>"높음"}}})).collect();
         let stats=v.cast.first().map(|c|format!("호감 {}  신뢰 {}  긴장 {}",c.affection,c.trust,c.tension)).unwrap_or_default();
-        json!({"id":meta.map(|p|p.dir_name.as_str()).unwrap_or_default(),"room":keys.1.trim_start_matches("room:"),"title":v.story_title,"speaker":s.speaker(),"location":v.location_display,"turn":v.status.turn,"portrait":portrait,"background":background,"history":history,"choices":choices,"stats":stats,"preview":s.preview(),"busy":s.busy(),"undo":v.undo_checkpoint_id.is_some(),"panels":s.state_panel().2,"play":format!("{:?}",play.mode).to_lowercase(),"edit":play.edit})
+        json!({"id":meta.map(|p|p.dir_name.as_str()).unwrap_or_default(),"room":keys.1.trim_start_matches("room:"),"title":v.story_title,"speaker":s.speaker(),"location":v.location_display,"turn":v.status.turn,"portrait":portrait,"background":background,"history":history,"choices":choices,"stats":stats,"preview":s.preview(),"busy":s.busy(),"undo":v.undo_checkpoint_id.is_some(),"panels":panels,"play":format!("{:?}",play.mode).to_lowercase(),"edit":play.edit})
     });
         let notice = s
             .notice()
@@ -186,7 +187,7 @@ impl Bridge {
         settings.layouts.clear();
         let mut ui = json!(settings);
         ui["sort"] = json!(index.sort);
-        ui["tools"] = json!({"models":self.models.get(),"modules":modules,"play":play,"assets":assets,"imageStatus":s.image_status.get(),"generating":s.image_job.get().is_some(),"backup":preview,"transfer":s.transfer.status.get(),"slots":self.slots.get(),"inventory":s.state_panel().1,"journal":s.journal()});
+        ui["tools"] = json!({"models":self.models.get(),"modules":modules,"play":play,"assets":assets,"imageStatus":s.image_status.get(),"generating":s.image_job.get().is_some(),"backup":preview,"transfer":s.transfer.status.get(),"slots":self.slots.get(),"inventory":inventory,"journal":s.journal()});
         json!({"packs":entries,"first":first,"loading":s.loading_packs()||s.opening(),"layout":layout,"roomOnly":room_only,"story":story,"notice":notice,"greetings":s.greeting_prompt().then(||s.greetings.get()),"newRoom":s.library.new_room.get(),"settings":ui})
     }
     fn dispatch(self, cmd: &Value) -> Result<(), String> {

@@ -508,6 +508,7 @@ impl Store {
             s.layouts
                 .get(&room)
                 .or_else(|| s.layouts.get(&story))
+                .or_else(|| s.layouts.get("default"))
                 .copied()
                 .unwrap_or(settings::Layout {
                     mode: s.reading,
@@ -521,6 +522,7 @@ impl Store {
         let mut saved = self.settings.get_untracked();
         if story.is_empty() {
             saved.reading = value.mode;
+            saved.layouts.insert("default".into(), value);
         } else if room_only {
             saved.layouts.insert(room, value);
         } else {

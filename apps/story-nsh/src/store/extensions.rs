@@ -244,6 +244,7 @@ impl Store {
             self.session.with(|slot| {
                 slot.as_ref()
                     .map(|sesh| s.extensions.policy(&sesh.engine.game))
+                    .or_else(|| s.extensions.play.get("").cloned())
                     .unwrap_or_default()
             })
         })
