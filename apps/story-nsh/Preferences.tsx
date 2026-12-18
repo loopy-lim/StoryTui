@@ -2,14 +2,18 @@ import { Scroll, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 import { tablet } from "./tablet";
 
+/// `current`, when given, is the live value (a shared signal): the row and
+/// the highlighted option follow it, so an edit elsewhere shows here too.
 export function select<T>(
   label: string,
   items: [T, string][],
   initial: T,
   change: (v: T) => void,
+  current?: () => T,
 ) {
-  const chosen = signal(initial),
+  const own = signal(initial),
     open = signal(false);
+  const chosen = () => (current ? current() : own());
   return (
     <View class="border-b border-border">
       <Button
@@ -42,7 +46,7 @@ export function select<T>(
               classList={{ "border-l-2 border-primary": chosen() === v }}
               selected={chosen() === v}
               onPress={() => {
-                chosen.set(v);
+                own.set(v);
                 change(v);
                 open.set(false);
               }}

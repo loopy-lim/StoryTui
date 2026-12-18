@@ -409,7 +409,8 @@ impl Bridge {
                     crate::chatgpt::sign_in(view).await;
                     signing_in.set(false);
                     // The live session must hold the new connection now.
-                    store.apply_settings(store.settings());
+                    let settings = store.settings();
+                    store.rebuild_provider(&settings);
                 });
             }
             "chatgptLogout" => {
@@ -427,7 +428,8 @@ impl Bridge {
                     }
                     // Rebuilding fails without credentials, which retires the
                     // old provider instead of leaving a working one behind.
-                    store.apply_settings(store.settings());
+                    let settings = store.settings();
+                    store.rebuild_provider(&settings);
                 });
             }
             "models" => {
@@ -448,10 +450,12 @@ impl Bridge {
                     self.models_request,
                 );
                 s.spawn_session(async move {
+                    let outcome = listing.await;
+                    // Only the newest request may change the list or the notice.
                     if request != models_request.get_untracked() {
-                        return; // a newer request owns the list now
+                        return;
                     }
-                    match listing.await {
+                    match outcome {
                         Ok(list) => {
                             models.set(list);
                             models_engine.set(engine);

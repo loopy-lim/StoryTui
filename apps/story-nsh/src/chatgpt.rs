@@ -72,7 +72,10 @@ static SOURCE: OnceLock<std::sync::RwLock<SharedSource>> = OnceLock::new();
 pub fn shared_token_source(credentials: ChatgptCredentials) -> ChatgptTokenSource {
     let slot = SOURCE.get_or_init(|| std::sync::RwLock::new(None));
     let epoch = story_provider::auth_epoch();
-    if let Some((created, source)) = slot.read().unwrap_or_else(PoisonError::into_inner).as_ref()
+    // Lookup and creation under one write lock: concurrent callers in the
+    // same epoch must all land on the same record.
+    let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some((created, source)) = slot.as_ref()
         && *created == epoch
     {
         return source.clone();
@@ -83,7 +86,7 @@ pub fn shared_token_source(credentials: ChatgptCredentials) -> ChatgptTokenSourc
         ChatgptOAuthEndpoints::default(),
         reqwest::Client::new(),
     );
-    *slot.write().unwrap_or_else(PoisonError::into_inner) = Some((epoch, source.clone()));
+    *slot = Some((epoch, source.clone()));
     source
 }
 

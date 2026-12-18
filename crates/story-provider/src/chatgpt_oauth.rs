@@ -237,18 +237,16 @@ pub async fn wait_for_callback(
                     Ok(pair) => pair,
                     Err(error) => return Err(OAuthError::Io(error)),
                 };
-                let permit = gates.clone().try_acquire_owned();
+                let Ok(permit) = gates.clone().try_acquire_owned() else {
+                    let mut stream = stream;
+                    respond(&mut stream, 503, "text/plain", "Busy").await;
+                    continue;
+                };
                 let tx = tx.clone();
                 let pending = pending.clone();
                 tokio::spawn(async move {
-                    let outcome = match permit {
-                        Ok(_permit) => handle_connection(stream, &pending).await,
-                        Err(_) => {
-                            let mut stream = stream;
-                            respond(&mut stream, 503, "text/plain", "Busy").await;
-                            CallbackOutcome::Ignored
-                        }
-                    };
+                    let outcome = handle_connection(stream, &pending).await;
+                    drop(permit);
                     let _ = tx.send(outcome).await;
                 });
             }
@@ -281,6 +279,10 @@ async fn handle_connection(mut stream: TcpStream, pending: &PendingAuth) -> Call
         respond(&mut stream, 404, "text/plain", "Not found").await;
         return CallbackOutcome::Ignored;
     }
+    if method != "GET" {
+        respond(&mut stream, 405, "text/plain", "Method not allowed").await;
+        return CallbackOutcome::Ignored;
+    }
     let Ok(query) = parse_query(&query) else {
         respond(&mut stream, 400, "text/plain", "Bad request").await;
         return CallbackOutcome::Ignored;
@@ -297,10 +299,6 @@ async fn handle_connection(mut stream: TcpStream, pending: &PendingAuth) -> Call
         respond(&mut stream, 400, "text/plain", "Bad request").await;
         return CallbackOutcome::Ignored;
     };
-    if method != "GET" {
-        respond(&mut stream, 405, "text/plain", "Method not allowed").await;
-        return CallbackOutcome::Ignored;
-    }
     respond(&mut stream, 200, "text/html; charset=utf-8", CALLBACK_PAGE).await;
     CallbackOutcome::Success(Callback {
         code: code.clone(),
@@ -318,8 +316,14 @@ async fn read_request_line(stream: &mut TcpStream) -> std::io::Result<Option<(St
             return Ok(None);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-            let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
+        // The request line ends with CRLF; a bare LF is tolerated.
+        let Some(pos) = buf.iter().position(|byte| *byte == b'\n') else {
+            continue;
+        };
+        {
+            let line = String::from_utf8_lossy(&buf[..pos])
+                .trim_end_matches('\r')
+                .to_owned();
             let mut parts = line.split_whitespace();
             return Ok(match (parts.next(), parts.next()) {
                 (Some(method), Some(target)) => Some((method.to_owned(), target.to_owned())),

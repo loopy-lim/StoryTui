@@ -207,7 +207,7 @@ function modelList(
 }
 function ChatgptConnection(p: Props) {
   const view = () => p.state().settings.tools.chatgpt as ChatgptView;
-  const fallback = view().url;
+  const fallback = () => view().url;
   return (
     <View class="gap-3">
       <If when={view().status === "none"}>
@@ -220,10 +220,10 @@ function ChatgptConnection(p: Props) {
         <Text class="text-foreground text-base">
           브라우저에서 로그인을 완료하면 앱으로 돌아와요.
         </Text>
-        <If when={fallback}>
+        <If when={fallback()}>
           {hint("브라우저를 자동으로 열지 못했어요.")}
           {action("로그인 링크 열기", () =>
-            openUrl(fallback ?? "").catch(() => {}),
+            openUrl(fallback() ?? "").catch(() => {}),
           )}
         </If>
       </If>
@@ -293,6 +293,7 @@ function Settings(p: Props) {
                 address.set(v);
               }
             },
+            address,
           )}
           {field("서버 주소", "", (v) => (s.base_url = v), false, false, address)}
           {text(s, "model", "모델 ID")}

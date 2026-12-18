@@ -569,11 +569,8 @@ impl Store {
         if previous.images.base_url != next.images.base_url {
             next.image_key = Default::default();
         }
-        let config = settings::provider_config(&next);
+        self.settings.set(next.clone());
         let saved = next.clone();
-        let pipeline = next.active_pipeline();
-        let models = next.active_models();
-        self.settings.set(saved.clone());
         let persist = self
             .io
             .with(|queue| queue.submit(move || settings::save(&saved)));
@@ -582,13 +579,22 @@ impl Store {
                 tracing::warn!(%message, "settings save failed");
             }
         });
+        self.rebuild_provider(&next);
+    }
+
+    /// Swap the live session onto the provider `next` selects when it is idle,
+    /// without persisting anything (the settings on disk already say `next`).
+    pub fn rebuild_provider(&self, next: &Settings) {
+        let config = settings::provider_config(next);
+        let pipeline = next.active_pipeline();
+        let models = next.active_models();
         let rebuild = self.session.with(|slot| {
             let session = slot.as_mut()?;
             if session.engine.pending.is_some() {
                 return None; // busy: new settings apply to the next session
             }
-            Some(settings::build_engine(&next).and_then(|provider| {
-                session.auxiliary = settings::build_auxiliary(&next)?;
+            Some(settings::build_engine(next).and_then(|provider| {
+                session.auxiliary = settings::build_auxiliary(next)?;
                 session.provider = provider;
                 session.pipeline = pipeline;
                 session.models = models;
@@ -600,7 +606,7 @@ impl Store {
             }))
         });
         match rebuild {
-            Some(Ok(())) => tracing::info!("provider rebuilt from new settings"),
+            Some(Ok(())) => tracing::info!("provider rebuilt"),
             Some(Err(message)) => {
                 tracing::warn!(%message, "provider rebuild failed; keeping the old provider");
             }

@@ -681,8 +681,12 @@ pub async fn handle_host_message(
                     // AC-3: one automatic retry per turn — unless the player
                     // cancelled, which is a decision, not a failure (the
                     // provider surfaces cancellation as an Err).
-                    let cancelled = matches!(error, ProviderError::Cancelled);
-                    if !cancelled && automation.arm_retry(generation_id, Instant::now()) {
+                    // A spent subscription is not retried: the answer cannot change.
+                    let transient = !matches!(
+                        error,
+                        ProviderError::Cancelled | ProviderError::Quota { .. }
+                    );
+                    if transient && automation.arm_retry(generation_id, Instant::now()) {
                         tracing::info!(
                             %generation_id,
                             stage = provider_failure_stage(&error),
@@ -783,8 +787,12 @@ pub async fn handle_host_message(
                         // automatic retry per turn as a single-pass generation
                         // — unless the player cancelled, which is a decision,
                         // not a failure.
-                        let cancelled = matches!(error, ProviderError::Cancelled);
-                        if !cancelled && automation.arm_retry(generation_id, Instant::now()) {
+                        // A spent subscription is not retried: the answer cannot change.
+                        let transient = !matches!(
+                            error,
+                            ProviderError::Cancelled | ProviderError::Quota { .. }
+                        );
+                        if transient && automation.arm_retry(generation_id, Instant::now()) {
                             tracing::info!(
                                 %generation_id,
                                 stage = provider_failure_stage(&error),
@@ -841,8 +849,12 @@ pub async fn handle_host_message(
                     // same one automatic retry per turn as a single-pass
                     // generation — unless the player cancelled, which is a
                     // decision, not a failure.
-                    let cancelled = matches!(error, ProviderError::Cancelled);
-                    if !cancelled && automation.arm_retry(generation_id, Instant::now()) {
+                    // A spent subscription is not retried: the answer cannot change.
+                    let transient = !matches!(
+                        error,
+                        ProviderError::Cancelled | ProviderError::Quota { .. }
+                    );
+                    if transient && automation.arm_retry(generation_id, Instant::now()) {
                         tracing::info!(
                             %generation_id,
                             stage = provider_failure_stage(&error),

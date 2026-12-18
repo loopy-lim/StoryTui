@@ -60,8 +60,12 @@ fn now() -> i64 {
 }
 
 fn signed_with_kid(kid: &str, claims: serde_json::Value) -> String {
+    signed_header(Some(kid), claims)
+}
+
+fn signed_header(kid: Option<&str>, claims: serde_json::Value) -> String {
     let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some(kid.to_owned());
+    header.kid = kid.map(str::to_owned);
     jsonwebtoken::encode(
         &header,
         &claims,
@@ -262,6 +266,23 @@ async fn callback_reports_access_denied_without_exchanging() {
 }
 
 #[tokio::test]
+async fn callback_accepts_a_request_line_terminated_by_a_bare_lf() {
+    let (listener, port) = bind_callback().await.unwrap();
+    let pending = PendingAuth::new(port);
+    let waiter = spawn_waiter(&pending, listener, Duration::from_secs(5)).await;
+    let response = send_raw(
+        port,
+        &format!(
+            "GET /auth/callback?code=lf&state={} HTTP/1.1\nHost: 127.0.0.1\n\n",
+            pending.state
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(waiter.await.unwrap().unwrap().code, "lf");
+}
+
+#[tokio::test]
 async fn callback_times_out_when_nothing_valid_arrives() {
     let (listener, port) = bind_callback().await.unwrap();
     let pending = PendingAuth::new(port);
@@ -342,7 +363,7 @@ async fn exchange_code_rejects_tokens_that_are_not_this_attempt_and_account() {
     let pending = PendingAuth::new(1455);
     let registration = oauth.registration();
     let nonce = pending.nonce.clone();
-    let cases: [(&str, String); 6] = [
+    let cases: [(&str, String); 8] = [
         (
             "another nonce",
             signed_id_token("oaiapp_test", "another-attempt"),
@@ -373,6 +394,20 @@ async fn exchange_code_rejects_tokens_that_are_not_this_attempt_and_account() {
             "unknown kid",
             signed_with_kid(
                 "not-in-jwks",
+                json!({"iss": "https://auth.openai.com", "sub": "s", "aud": "oaiapp_test", "exp": now() + 600, "nonce": nonce}),
+            ),
+        ),
+        (
+            "no exp",
+            signed_with_kid(
+                "test-key-1",
+                json!({"iss": "https://auth.openai.com", "sub": "s", "aud": "oaiapp_test", "nonce": nonce}),
+            ),
+        ),
+        (
+            "no kid against two keys",
+            signed_header(
+                None,
                 json!({"iss": "https://auth.openai.com", "sub": "s", "aud": "oaiapp_test", "exp": now() + 600, "nonce": nonce}),
             ),
         ),

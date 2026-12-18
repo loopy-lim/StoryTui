@@ -289,11 +289,14 @@ impl AntigravityProvider {
 
         // The pipes die with the child; a descendant holding them must not
         // hold this open. The text is only ever surfaced, never logged whole.
-        let stderr_text = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, stderr_task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let mut stderr_task = stderr_task;
+        let stderr_text = match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut stderr_task).await {
+            Ok(joined) => joined.unwrap_or_default(),
+            Err(_elapsed) => {
+                stderr_task.abort();
+                String::new()
+            }
+        };
         if !status.success() {
             tracing::warn!(
                 target: "story_provider::antigravity",
