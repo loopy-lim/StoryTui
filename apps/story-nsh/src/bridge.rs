@@ -29,7 +29,7 @@ struct Bridge {
     artwork: Signal<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
     chatgpt: Signal<crate::chatgpt::Connection>,
     signing_in: Signal<bool>,
-    sign_in_attempt: Signal<Option<tokio_util::sync::CancellationToken>>,
+    sign_in_attempt: Signal<Option<std::sync::Arc<tokio_util::sync::CancellationToken>>>,
     models_engine: Signal<String>,
     models_request: Signal<u64>,
 }
@@ -404,20 +404,28 @@ impl Bridge {
                 if let Some(previous) = self.sign_in_attempt.get_untracked() {
                     previous.cancel();
                 }
-                let cancel = tokio_util::sync::CancellationToken::new();
+                let cancel = std::sync::Arc::new(tokio_util::sync::CancellationToken::new());
                 self.sign_in_attempt.set(Some(cancel.clone()));
                 self.signing_in.set(true);
                 let view = self.chatgpt;
                 let signing_in = self.signing_in;
+                let attempt = self.sign_in_attempt;
                 let store = self.store;
                 // The store outlives request effects; a later command must not
                 // drop the loopback listener.
                 s.spawn_session(async move {
-                    crate::chatgpt::sign_in(view, cancel.clone()).await;
+                    let outcome = crate::chatgpt::sign_in(view, (*cancel).clone()).await;
+                    // A replaced attempt no longer owns the screen or the flag.
+                    let live = attempt
+                        .get_untracked()
+                        .is_some_and(|current| std::sync::Arc::ptr_eq(&current, &cancel));
+                    if !live {
+                        return;
+                    }
                     signing_in.set(false);
-                    if cancel.is_cancelled() {
-                        // A replaced or cancelled attempt leaves the stored
-                        // connection, if any, as it was.
+                    if outcome == crate::chatgpt::SignInOutcome::Cancelled {
+                        // A cancelled attempt leaves the stored connection, if
+                        // any, as it was.
                         view.set(crate::chatgpt::current());
                         return;
                     }

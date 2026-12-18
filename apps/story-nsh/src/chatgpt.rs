@@ -111,9 +111,19 @@ pub async fn sign_out() -> Result<(), String> {
     }
 }
 
-/// Runs the browser sign-in end to end, reporting progress on `view`.
-/// Cancelling `cancel` releases the loopback listener and returns to `none`.
-pub async fn sign_in(view: Signal<Connection>, cancel: CancellationToken) {
+/// How a sign-in attempt ended. `Cancelled` means the attempt was cancelled
+/// or replaced: nothing was stored and the caller owns the screen state.
+#[derive(Debug, PartialEq)]
+pub enum SignInOutcome {
+    Connected(Box<ChatgptCredentials>),
+    Cancelled,
+    Failed(String),
+}
+
+/// Runs the browser sign-in end to end, reporting progress on `view`. The
+/// final state is written unless the attempt was cancelled, in which case
+/// the caller owns the screen.
+pub async fn sign_in(view: Signal<Connection>, cancel: CancellationToken) -> SignInOutcome {
     let opener: UrlOpener =
         Arc::new(|url| Box::pin(async move { nsh_core::element::open_url(url).await }));
     sign_in_with(
@@ -122,49 +132,61 @@ pub async fn sign_in(view: Signal<Connection>, cancel: CancellationToken) {
         opener,
         cancel,
     )
-    .await;
+    .await
 }
 
-/// Binds the loopback callback, opens the browser on the authorize URL, waits
-/// for the callback, then registers the client and stores the credentials.
-/// Every step reports through `progress`; the last report is `connected` or
-/// `error`.
+/// The flow behind [`sign_in`] with explicit endpoints and opener. Reports
+/// `pending` while the browser is out and the final state on success or
+/// failure; a cancelled attempt reports nothing more.
 pub async fn sign_in_with(
     endpoints: &ChatgptOAuthEndpoints,
     progress: impl Fn(Connection) + Sync,
     open_url: UrlOpener,
     cancel: CancellationToken,
-) {
-    let next = match run_sign_in(endpoints, &progress, &open_url, &cancel).await {
-        Ok(credentials) => connected(&credentials),
-        Err(SignInOutcome::Cancelled) => Connection::default(),
-        Err(SignInOutcome::Failed(error)) => Connection {
-            status: Status::Error,
-            error: Some(error),
-            ..Default::default()
-        },
-    };
-    progress(next);
+) -> SignInOutcome {
+    let outcome = run_sign_in(endpoints, &progress, &open_url, &cancel).await;
+    match outcome {
+        Ok(credentials) => {
+            progress(connected(&credentials));
+            SignInOutcome::Connected(Box::new(credentials))
+        }
+        Err(SignInEnd::Cancelled) => SignInOutcome::Cancelled,
+        Err(SignInEnd::Failed(error)) => {
+            progress(Connection {
+                status: Status::Error,
+                error: Some(error.clone()),
+                ..Default::default()
+            });
+            SignInOutcome::Failed(error)
+        }
+    }
 }
 
-enum SignInOutcome {
+enum SignInEnd {
     Cancelled,
     Failed(String),
 }
 
+type SignInResult = Result<ChatgptCredentials, SignInEnd>;
+
+/// Every await after the browser opens is cancellable, and the credentials
+/// are stored only while this attempt is still the live one: a cancel or a
+/// sign-out that raced the exchange must never be undone by a late save.
 async fn run_sign_in(
     endpoints: &ChatgptOAuthEndpoints,
     progress: &(impl Fn(Connection) + Sync),
     open_url: &UrlOpener,
     cancel: &CancellationToken,
-) -> Result<ChatgptCredentials, SignInOutcome> {
+) -> SignInResult {
+    let start_epoch = story_provider::auth_epoch();
+    let failed = |error: String| SignInEnd::Failed(error);
     let host_id = load_or_create_host_id(&crate::dirs::chatgpt_host_path())
-        .map_err(|e| SignInOutcome::Failed(format!("기기 ID를 저장하지 못했어요: {e}")))?;
+        .map_err(|e| failed(format!("기기 ID를 저장하지 못했어요: {e}")))?;
     let saved = ChatgptRegistration::load(&crate::dirs::chatgpt_client_path());
     let previous = credentials();
     let (listener, port) = bind_callback()
         .await
-        .map_err(|e| SignInOutcome::Failed(format!("로그인 응답을 기다릴 수 없어요: {e}")))?;
+        .map_err(|e| failed(format!("로그인 응답을 기다릴 수 없어요: {e}")))?;
     let pending = PendingAuth::new(port);
     let url = pending.authorize_url(&host_id, saved.as_ref(), previous.as_ref(), endpoints);
     let opened = open_url(url.clone()).await;
@@ -175,31 +197,33 @@ async fn run_sign_in(
     });
     let callback = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(SignInOutcome::Cancelled),
+        () = cancel.cancelled() => return Err(SignInEnd::Cancelled),
         callback = wait_for_callback(listener, &pending, SIGN_IN_TIMEOUT) => {
-            callback.map_err(|e| SignInOutcome::Failed(describe(e)))?
+            callback.map_err(|e| failed(describe(e)))?
         }
     };
     let registration = registration_from_callback(&callback, &host_id, saved.as_ref())
-        .map_err(|e| SignInOutcome::Failed(describe(e)))?;
+        .map_err(|e| failed(describe(e)))?;
     registration
         .save(&crate::dirs::chatgpt_client_path())
-        .map_err(|e| SignInOutcome::Failed(format!("등록 정보를 저장하지 못했어요: {e}")))?;
-    let credentials = exchange_code(
-        &pending,
-        &callback,
-        &registration,
-        endpoints,
-        &reqwest::Client::new(),
-    )
-    .await
-    .map_err(|e| SignInOutcome::Failed(describe(e)))?;
+        .map_err(|e| failed(format!("등록 정보를 저장하지 못했어요: {e}")))?;
+    let http = reqwest::Client::new();
+    let credentials = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(SignInEnd::Cancelled),
+        exchanged = exchange_code(&pending, &callback, &registration, endpoints, &http) => {
+            exchanged.map_err(|e| failed(describe(e)))?
+        }
+    };
     with_authorizations(|| {
+        if cancel.is_cancelled() || story_provider::auth_epoch() != start_epoch {
+            return Err(SignInEnd::Cancelled);
+        }
         // A new login retires every token source of the previous session.
         invalidate_authorizations();
         credentials
             .save(&crate::dirs::chatgpt_auth_path())
-            .map_err(|e| SignInOutcome::Failed(format!("로그인 정보를 저장하지 못했어요: {e}")))
+            .map_err(|e| failed(format!("로그인 정보를 저장하지 못했어요: {e}")))
     })
     .await?;
     Ok(credentials)
