@@ -441,9 +441,13 @@ impl Bridge {
             }
             "chatgptLogout" => {
                 s.cancel_generation();
+                // Clearing the handle makes the stopped attempt non-live: it
+                // then returns without writing the screen, whatever sign-out does.
                 if let Some(attempt) = self.sign_in_attempt.get_untracked() {
                     attempt.cancel();
                 }
+                self.sign_in_attempt.set(None);
+                self.signing_in.set(false);
                 let view = self.chatgpt;
                 let store = self.store;
                 s.spawn_session(async move {
@@ -455,8 +459,8 @@ impl Bridge {
                             ..Default::default()
                         }),
                     }
-                    // Rebuilding fails without credentials, which retires the
-                    // old provider instead of leaving a working one behind.
+                    // Sign-out already retired every token source; rebuilding
+                    // fails without credentials and keeps that retired provider.
                     let settings = store.settings();
                     store.rebuild_provider(&settings);
                 });

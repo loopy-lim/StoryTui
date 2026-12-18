@@ -677,7 +677,7 @@ pub async fn validate_id_token(
         .iter()
         .filter(|k| k.kty == "RSA" && !k.n.is_empty() && !k.e.is_empty());
     // A `kid` must match exactly; without one only a single-key set is trusted.
-    let key = match header.kid.as_deref() {
+    let key = match header.kid.as_deref().filter(|kid| !kid.is_empty()) {
         Some(kid) => rsa_keys.find(|k| k.kid == kid),
         None => match (rsa_keys.next(), rsa_keys.next()) {
             (only, None) => only,

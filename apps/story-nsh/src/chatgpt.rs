@@ -190,6 +190,9 @@ async fn run_sign_in(
     let pending = PendingAuth::new(port);
     let url = pending.authorize_url(&host_id, saved.as_ref(), previous.as_ref(), endpoints);
     let opened = open_url(url.clone()).await;
+    if cancel.is_cancelled() {
+        return Err(SignInEnd::Cancelled);
+    }
     progress(Connection {
         status: Status::Pending,
         url: (!opened).then_some(url),
