@@ -70,6 +70,8 @@ pub enum OAuthError {
     Network(String),
     #[error("timeout")]
     Timeout,
+    #[error("sign-in cancelled")]
+    Cancelled,
     #[error("denied: {0}")]
     Denied(String),
     #[error("authorization revoked: sign in again")]
@@ -239,7 +241,12 @@ pub async fn wait_for_callback(
                 };
                 let Ok(permit) = gates.clone().try_acquire_owned() else {
                     let mut stream = stream;
-                    respond(&mut stream, 503, "text/plain", "Busy").await;
+                    // Bounded: a stalled client here must not hold the accept loop.
+                    let _ = tokio::time::timeout(
+                        CONNECTION_READ_TIMEOUT,
+                        respond(&mut stream, 503, "text/plain", "Busy"),
+                    )
+                    .await;
                     continue;
                 };
                 let tx = tx.clone();

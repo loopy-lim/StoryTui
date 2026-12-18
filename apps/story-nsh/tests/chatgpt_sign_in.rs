@@ -86,6 +86,7 @@ type SignInRun = (
     mpsc::Receiver<Connection>,
     Reports,
     Opened,
+    tokio_util::sync::CancellationToken,
 );
 
 /// Runs one sign-in on its own thread (the platform opener's future is not
@@ -110,12 +111,14 @@ fn spawn_sign_in(endpoints: &ChatgptOAuthEndpoints, browser_opens: bool) -> Sign
         })
     };
     let endpoints = endpoints.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let token = cancel.clone();
     let task = std::thread::spawn(move || {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(chatgpt::sign_in_with(&endpoints, progress, opener));
+            .block_on(chatgpt::sign_in_with(&endpoints, progress, opener, token));
     });
-    (task, rx, reports, opened)
+    (task, rx, reports, opened, cancel)
 }
 
 async fn wait_pending(rx: &mpsc::Receiver<Connection>) -> Connection {
@@ -125,6 +128,36 @@ async fn wait_pending(rx: &mpsc::Receiver<Connection>) -> Connection {
 }
 /// One process-wide data root (`OnceLock`), so both halves run in sequence
 /// inside a single test rather than racing on it.
+#[test]
+fn cancelling_a_pending_sign_in_releases_the_listener_and_returns_to_none() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (task, rx, reports, opened, cancel) =
+            spawn_sign_in(&ChatgptOAuthEndpoints::default(), true);
+        let pending = wait_pending(&rx).await;
+        assert!(pending.url.is_none());
+        let query = query_of(opened.lock().unwrap().first().unwrap());
+        let port = port_of(&query["redirect_uri"]);
+        let before = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+        assert!(
+            before.is_ok(),
+            "the listener waits while the attempt is pending"
+        );
+        drop(before);
+        cancel.cancel();
+        task.join().unwrap();
+        let done = reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(done.status, Status::None, "{done:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "cancelling must close the loopback listener"
+        );
+    });
+}
+
 #[test]
 fn sign_in_handles_denied_consent_then_registers_and_reauthorizes() {
     let root = tempfile::tempdir().unwrap();
@@ -137,7 +170,8 @@ fn sign_in_handles_denied_consent_then_registers_and_reauthorizes() {
 }
 
 async fn denied_consent_keeps_nothing() {
-    let (task, rx, reports, opened) = spawn_sign_in(&ChatgptOAuthEndpoints::default(), false);
+    let (task, rx, reports, opened, _cancel) =
+        spawn_sign_in(&ChatgptOAuthEndpoints::default(), false);
     let pending = wait_pending(&rx).await;
     assert!(
         pending.url.is_some(),
@@ -191,7 +225,7 @@ async fn registers_then_reauthorizes() {
         ..ChatgptOAuthEndpoints::default()
     };
 
-    let (first, rx, reports, opened) = spawn_sign_in(&endpoints, true);
+    let (first, rx, reports, opened, _cancel) = spawn_sign_in(&endpoints, true);
     let pending = wait_pending(&rx).await;
     assert!(
         pending.url.is_none(),
@@ -236,7 +270,7 @@ async fn registers_then_reauthorizes() {
     assert_eq!(stored.client_id, "oaiapp_1");
     assert_eq!(stored.access_token, "at-1");
 
-    let (second, rx, reports, opened) = spawn_sign_in(&endpoints, true);
+    let (second, rx, reports, opened, _cancel) = spawn_sign_in(&endpoints, true);
     wait_pending(&rx).await;
     let url = opened.lock().unwrap().first().cloned().unwrap();
     let query = query_of(&url);

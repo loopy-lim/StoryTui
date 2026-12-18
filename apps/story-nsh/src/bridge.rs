@@ -29,6 +29,7 @@ struct Bridge {
     artwork: Signal<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
     chatgpt: Signal<crate::chatgpt::Connection>,
     signing_in: Signal<bool>,
+    sign_in_attempt: Signal<Option<tokio_util::sync::CancellationToken>>,
     models_engine: Signal<String>,
     models_request: Signal<u64>,
 }
@@ -47,6 +48,7 @@ pub fn Backend(props: BackendProps, cx: Scope<BackendEvent>) -> impl IntoElement
         artwork: signal(Default::default()),
         chatgpt: signal(crate::chatgpt::current()),
         signing_in: signal(false),
+        sign_in_attempt: signal(None),
         models_engine: signal(String::new()),
         models_request: signal(0),
     };
@@ -398,26 +400,45 @@ impl Bridge {
                 s.apply_settings(settings)
             }
             "chatgptLogin" => {
-                if self.signing_in.get_untracked() {
-                    return Err("이미 로그인을 진행 중이에요. 브라우저에서 로그인을 완료하거나 잠시 기다려 주세요.".into());
+                // A new attempt replaces a pending one instead of refusing it.
+                if let Some(previous) = self.sign_in_attempt.get_untracked() {
+                    previous.cancel();
                 }
+                let cancel = tokio_util::sync::CancellationToken::new();
+                self.sign_in_attempt.set(Some(cancel.clone()));
                 self.signing_in.set(true);
                 let view = self.chatgpt;
                 let signing_in = self.signing_in;
                 let store = self.store;
-                spawn(async move {
-                    crate::chatgpt::sign_in(view).await;
+                // The store outlives request effects; a later command must not
+                // drop the loopback listener.
+                s.spawn_session(async move {
+                    crate::chatgpt::sign_in(view, cancel.clone()).await;
                     signing_in.set(false);
+                    if cancel.is_cancelled() {
+                        // A replaced or cancelled attempt leaves the stored
+                        // connection, if any, as it was.
+                        view.set(crate::chatgpt::current());
+                        return;
+                    }
                     // The live session must hold the new connection now.
                     let settings = store.settings();
                     store.rebuild_provider(&settings);
                 });
             }
+            "chatgptCancel" => {
+                if let Some(attempt) = self.sign_in_attempt.get_untracked() {
+                    attempt.cancel();
+                }
+            }
             "chatgptLogout" => {
                 s.cancel_generation();
+                if let Some(attempt) = self.sign_in_attempt.get_untracked() {
+                    attempt.cancel();
+                }
                 let view = self.chatgpt;
                 let store = self.store;
-                spawn(async move {
+                s.spawn_session(async move {
                     match crate::chatgpt::sign_out().await {
                         Ok(()) => view.set(crate::chatgpt::current()),
                         Err(error) => view.set(crate::chatgpt::Connection {
@@ -439,10 +460,15 @@ impl Bridge {
                     .filter(|engine| !engine.is_empty())
                     .unwrap_or(&settings.mode)
                     .to_owned();
-                let listing = crate::settings::list_models(&settings, &engine)?;
+                // Numbered before the call, and the previous engine's list
+                // cleared: an immediate failure (not signed in) still retires
+                // every older request and never shows a stale list.
                 self.models_request
                     .set(self.models_request.get_untracked().wrapping_add(1));
                 let request = self.models_request.get_untracked();
+                self.models.set(Vec::new());
+                self.models_engine.set(engine.clone());
+                let listing = crate::settings::list_models(&settings, &engine)?;
                 let (models, models_engine, feedback, models_request) = (
                     self.models,
                     self.models_engine,

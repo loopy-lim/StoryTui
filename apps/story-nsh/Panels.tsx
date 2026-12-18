@@ -226,6 +226,7 @@ function ChatgptConnection(p: Props) {
             openUrl(fallback() ?? "").catch(() => {}),
           )}
         </If>
+        {action("로그인 취소", () => p.send("chatgptCancel"))}
       </If>
       <If when={view().status === "connected"}>
         <Text class="text-foreground font-medium text-base">
@@ -288,12 +289,14 @@ function Settings(p: Props) {
             [...presets, ["", "직접 입력"]],
             s.base_url,
             (v) => {
-              if (v) {
-                s.base_url = v;
+              // "직접 입력" clears a preset but keeps a hand-typed address.
+              if (v || presets.some(([preset]) => preset === address())) {
                 address.set(v);
               }
+              s.base_url = address();
             },
-            address,
+            // Any address that is not a preset reads as "직접 입력".
+            () => presets.find(([preset]) => preset === address())?.[0] ?? "",
           )}
           {field("서버 주소", "", (v) => (s.base_url = v), false, false, address)}
           {text(s, "model", "모델 ID")}

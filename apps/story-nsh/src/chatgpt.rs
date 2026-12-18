@@ -17,6 +17,7 @@ use story_provider::{
     PendingAuth, bind_callback, exchange_code, invalidate_authorizations, load_or_create_host_id,
     registration_from_callback, wait_for_callback, with_authorizations,
 };
+use tokio_util::sync::CancellationToken;
 
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -111,13 +112,15 @@ pub async fn sign_out() -> Result<(), String> {
 }
 
 /// Runs the browser sign-in end to end, reporting progress on `view`.
-pub async fn sign_in(view: Signal<Connection>) {
+/// Cancelling `cancel` releases the loopback listener and returns to `none`.
+pub async fn sign_in(view: Signal<Connection>, cancel: CancellationToken) {
     let opener: UrlOpener =
         Arc::new(|url| Box::pin(async move { nsh_core::element::open_url(url).await }));
     sign_in_with(
         &ChatgptOAuthEndpoints::default(),
         move |connection| view.set(connection),
         opener,
+        cancel,
     )
     .await;
 }
@@ -130,11 +133,12 @@ pub async fn sign_in_with(
     endpoints: &ChatgptOAuthEndpoints,
     progress: impl Fn(Connection) + Sync,
     open_url: UrlOpener,
+    cancel: CancellationToken,
 ) {
-    let outcome = run_sign_in(endpoints, &progress, &open_url).await;
-    let next = match outcome {
+    let next = match run_sign_in(endpoints, &progress, &open_url, &cancel).await {
         Ok(credentials) => connected(&credentials),
-        Err(error) => Connection {
+        Err(SignInOutcome::Cancelled) => Connection::default(),
+        Err(SignInOutcome::Failed(error)) => Connection {
             status: Status::Error,
             error: Some(error),
             ..Default::default()
@@ -143,18 +147,24 @@ pub async fn sign_in_with(
     progress(next);
 }
 
+enum SignInOutcome {
+    Cancelled,
+    Failed(String),
+}
+
 async fn run_sign_in(
     endpoints: &ChatgptOAuthEndpoints,
     progress: &(impl Fn(Connection) + Sync),
     open_url: &UrlOpener,
-) -> Result<ChatgptCredentials, String> {
+    cancel: &CancellationToken,
+) -> Result<ChatgptCredentials, SignInOutcome> {
     let host_id = load_or_create_host_id(&crate::dirs::chatgpt_host_path())
-        .map_err(|e| format!("기기 ID를 저장하지 못했어요: {e}"))?;
+        .map_err(|e| SignInOutcome::Failed(format!("기기 ID를 저장하지 못했어요: {e}")))?;
     let saved = ChatgptRegistration::load(&crate::dirs::chatgpt_client_path());
     let previous = credentials();
     let (listener, port) = bind_callback()
         .await
-        .map_err(|e| format!("로그인 응답을 기다릴 수 없어요: {e}"))?;
+        .map_err(|e| SignInOutcome::Failed(format!("로그인 응답을 기다릴 수 없어요: {e}")))?;
     let pending = PendingAuth::new(port);
     let url = pending.authorize_url(&host_id, saved.as_ref(), previous.as_ref(), endpoints);
     let opened = open_url(url.clone()).await;
@@ -163,14 +173,18 @@ async fn run_sign_in(
         url: (!opened).then_some(url),
         ..Default::default()
     });
-    let callback = wait_for_callback(listener, &pending, SIGN_IN_TIMEOUT)
-        .await
-        .map_err(describe)?;
-    let registration =
-        registration_from_callback(&callback, &host_id, saved.as_ref()).map_err(describe)?;
+    let callback = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(SignInOutcome::Cancelled),
+        callback = wait_for_callback(listener, &pending, SIGN_IN_TIMEOUT) => {
+            callback.map_err(|e| SignInOutcome::Failed(describe(e)))?
+        }
+    };
+    let registration = registration_from_callback(&callback, &host_id, saved.as_ref())
+        .map_err(|e| SignInOutcome::Failed(describe(e)))?;
     registration
         .save(&crate::dirs::chatgpt_client_path())
-        .map_err(|e| format!("등록 정보를 저장하지 못했어요: {e}"))?;
+        .map_err(|e| SignInOutcome::Failed(format!("등록 정보를 저장하지 못했어요: {e}")))?;
     let credentials = exchange_code(
         &pending,
         &callback,
@@ -179,13 +193,13 @@ async fn run_sign_in(
         &reqwest::Client::new(),
     )
     .await
-    .map_err(describe)?;
+    .map_err(|e| SignInOutcome::Failed(describe(e)))?;
     with_authorizations(|| {
         // A new login retires every token source of the previous session.
         invalidate_authorizations();
         credentials
             .save(&crate::dirs::chatgpt_auth_path())
-            .map_err(|e| format!("로그인 정보를 저장하지 못했어요: {e}"))
+            .map_err(|e| SignInOutcome::Failed(format!("로그인 정보를 저장하지 못했어요: {e}")))
     })
     .await?;
     Ok(credentials)
@@ -197,6 +211,7 @@ fn describe(error: OAuthError) -> String {
             "OpenAI에 연결하지 못했어요. 네트워크를 확인하고 다시 시도하세요.".into()
         }
         OAuthError::Timeout => "로그인이 시간 안에 끝나지 않았어요. 다시 시도하세요.".into(),
+        OAuthError::Cancelled => "로그인을 취소했어요.".into(),
         OAuthError::Denied(_) => {
             "ChatGPT 플랜 사용이 허용되지 않았어요. 다시 시도하고 'Use your ChatGPT plan'을 허용하세요.".into()
         }
