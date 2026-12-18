@@ -196,4 +196,9 @@ pub enum ProviderError {
     /// Model output present but failed strict parsing / recovery.
     #[error("invalid generation: {0}")]
     InvalidGeneration(String),
+    /// The account's subscription allowance is spent or no longer honored
+    /// (`scope` is the server's code). Not transient: retrying now cannot
+    /// help, so hosts surface it instead of retrying.
+    #[error("subscription quota: {scope}")]
+    Quota { scope: String },
 }

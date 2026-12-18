@@ -28,6 +28,9 @@ struct Bridge {
     models: Signal<Vec<String>>,
     artwork: Signal<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
     chatgpt: Signal<crate::chatgpt::Connection>,
+    signing_in: Signal<bool>,
+    models_engine: Signal<String>,
+    models_request: Signal<u64>,
 }
 
 /// Keeps the Rust story session alive independently of mounted TSX screens.
@@ -43,6 +46,9 @@ pub fn Backend(props: BackendProps, cx: Scope<BackendEvent>) -> impl IntoElement
         models: signal(Vec::new()),
         artwork: signal(Default::default()),
         chatgpt: signal(crate::chatgpt::current()),
+        signing_in: signal(false),
+        models_engine: signal(String::new()),
+        models_request: signal(0),
     };
     spawn(async move { store.refresh_packs() });
     effect(move || {
@@ -191,7 +197,7 @@ impl Bridge {
         ui["sort"] = json!(index.sort);
         ui["engines"] = json!(crate::settings::MODES);
         ui["serverPresets"] = json!(crate::settings::server_presets());
-        ui["tools"] = json!({"models":self.models.get(),"modules":modules,"play":play,"assets":assets,"imageStatus":s.image_status.get(),"generating":s.image_job.get().is_some(),"backup":preview,"transfer":s.transfer.status.get(),"slots":self.slots.get(),"chatgpt":self.chatgpt.get(),"inventory":inventory,"journal":s.journal()});
+        ui["tools"] = json!({"models":self.models.get(),"modules":modules,"play":play,"assets":assets,"imageStatus":s.image_status.get(),"generating":s.image_job.get().is_some(),"backup":preview,"transfer":s.transfer.status.get(),"slots":self.slots.get(),"chatgpt":self.chatgpt.get(),"signingIn":self.signing_in.get(),"modelsEngine":self.models_engine.get(),"inventory":inventory,"journal":s.journal()});
         json!({"packs":entries,"first":first,"loading":s.loading_packs()||s.opening(),"layout":layout,"roomOnly":room_only,"story":story,"notice":notice,"greetings":s.greeting_prompt().then(||s.greetings.get()),"newRoom":s.library.new_room.get(),"settings":ui})
     }
     fn dispatch(self, cmd: &Value) -> Result<(), String> {
@@ -392,20 +398,65 @@ impl Bridge {
                 s.apply_settings(settings)
             }
             "chatgptLogin" => {
+                if self.signing_in.get_untracked() {
+                    return Err("이미 로그인을 진행 중이에요. 브라우저에서 로그인을 완료하거나 잠시 기다려 주세요.".into());
+                }
+                self.signing_in.set(true);
                 let view = self.chatgpt;
-                spawn(async move { crate::chatgpt::sign_in(view).await });
+                let signing_in = self.signing_in;
+                let store = self.store;
+                spawn(async move {
+                    crate::chatgpt::sign_in(view).await;
+                    signing_in.set(false);
+                    // The live session must hold the new connection now.
+                    store.apply_settings(store.settings());
+                });
             }
             "chatgptLogout" => {
-                crate::chatgpt::sign_out()?;
-                self.chatgpt.set(crate::chatgpt::current());
+                s.cancel_generation();
+                let view = self.chatgpt;
+                let store = self.store;
+                spawn(async move {
+                    match crate::chatgpt::sign_out().await {
+                        Ok(()) => view.set(crate::chatgpt::current()),
+                        Err(error) => view.set(crate::chatgpt::Connection {
+                            status: crate::chatgpt::Status::Error,
+                            error: Some(error),
+                            ..Default::default()
+                        }),
+                    }
+                    // Rebuilding fails without credentials, which retires the
+                    // old provider instead of leaving a working one behind.
+                    store.apply_settings(store.settings());
+                });
             }
             "models" => {
                 let settings = s.settings();
-                let listing = crate::settings::list_models(&settings)?;
+                let engine = p
+                    .as_str()
+                    .filter(|engine| !engine.is_empty())
+                    .unwrap_or(&settings.mode)
+                    .to_owned();
+                let listing = crate::settings::list_models(&settings, &engine)?;
+                self.models_request
+                    .set(self.models_request.get_untracked().wrapping_add(1));
+                let request = self.models_request.get_untracked();
+                let (models, models_engine, feedback, models_request) = (
+                    self.models,
+                    self.models_engine,
+                    self.feedback,
+                    self.models_request,
+                );
                 s.spawn_session(async move {
+                    if request != models_request.get_untracked() {
+                        return; // a newer request owns the list now
+                    }
                     match listing.await {
-                        Ok(models) => self.models.set(models),
-                        Err(message) => self.feedback.set(message),
+                        Ok(list) => {
+                            models.set(list);
+                            models_engine.set(engine);
+                        }
+                        Err(message) => feedback.set(message),
                     }
                 });
             }

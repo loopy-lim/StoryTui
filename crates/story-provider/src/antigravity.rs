@@ -27,6 +27,7 @@ use crate::recovery::{parse_generated_choices, parse_generated_turn};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_UNBOUNDED_TIMEOUT_S: u64 = 600;
 const STDERR_CAP_BYTES: usize = 16 * 1024;
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const JSON_FINAL_INSTRUCTION: &str = "위 지침에 따라 이번 턴의 결과를 JSON 스키마에 맞춰 JSON 객체 하나로만 출력하세요. 도구를 사용하지 마세요.";
 const PROSE_FINAL_INSTRUCTION: &str =
     "위 지침에 따라 결과 본문만 출력하세요. 도구를 사용하지 마세요.";
@@ -286,13 +287,19 @@ impl AntigravityProvider {
             }
         };
 
-        let stderr_text = stderr_task.await.unwrap_or_default();
-        if !stderr_text.is_empty() && !status.success() {
+        // The pipes die with the child; a descendant holding them must not
+        // hold this open. The text is only ever surfaced, never logged whole.
+        let stderr_text = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, stderr_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if !status.success() {
             tracing::warn!(
                 target: "story_provider::antigravity",
                 exit_code = ?status.code(),
-                stderr = %stderr_text,
-                "agy exited with error"
+                stderr_bytes = stderr_text.len(),
+                "agy exited with an error"
             );
         }
 
@@ -301,6 +308,11 @@ impl AntigravityProvider {
                 "antigravity: no result event".to_string(),
             ));
         };
+        if !status.success() && result.status == "SUCCESS" {
+            return Err(ProviderError::Protocol(format!(
+                "antigravity: exited with {status:?} after a SUCCESS result"
+            )));
+        }
 
         map_terminal_result(result, accumulated_deltas, &stderr_text)
     }
@@ -662,13 +674,27 @@ fn map_terminal_result(
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| (!stderr_text.is_empty()).then(|| stderr_text.to_string()))
                 .unwrap_or_else(|| "antigravity: error".to_string());
-            Err(ProviderError::Unavailable(detail))
+            Err(ProviderError::Unavailable(single_line(&detail)))
         }
         "CANCELED" => Err(ProviderError::Cancelled),
         other => Err(ProviderError::Protocol(format!(
             "antigravity status {other}"
         ))),
     }
+}
+
+/// One line, at most 300 chars: the detail reaches the player's screen.
+fn single_line(text: &str) -> String {
+    let mut line: String = text
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.chars().count() > 300 {
+        line = line.chars().take(300).collect();
+    }
+    line
 }
 
 fn extract_json_payload(outcome: &HeadlessOutcome) -> Result<String, ProviderError> {

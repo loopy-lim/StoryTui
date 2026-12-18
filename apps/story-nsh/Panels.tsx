@@ -1,13 +1,4 @@
-import {
-  Image,
-  Scroll,
-  Text,
-  View,
-  effect,
-  openUrl,
-  signal,
-  windowSize,
-} from "nsh";
+import { Image, Scroll, Text, View, openUrl, signal, windowSize } from "nsh";
 import { select, PreferenceNav, PreferenceTitle } from "./Preferences";
 import { FolioStatusRow } from "./StoryShared";
 import { Button, Input } from "nsh/base";
@@ -56,12 +47,15 @@ function field(
   change: (s: string) => void,
   secret = false,
   multi = false,
+  shared?: ReturnType<typeof signal<string>>,
 ) {
-  const value = signal(initial);
+  const own = signal(initial);
+  const value = shared ?? own;
   return (
     <View class="gap-1">
       <Text class="text-foreground text-sm">{label}</Text>
       <Input
+        accessibilityLabel={label}
         class="text-foreground text-base border-b border-input py-2"
         style={{ minHeight: multi ? 100 : 40 }}
         multiline={multi}
@@ -178,11 +172,13 @@ type ChatgptView = {
 };
 function modelList(
   p: Props,
+  engine: () => string,
   chosen: () => string,
   choose: (model: string) => void,
 ) {
+  const listed = () => p.state().settings.tools.modelsEngine === engine();
   return (
-    <If when={p.state().settings.tools.models?.length}>
+    <If when={listed() && p.state().settings.tools.models?.length}>
       <View class="gap-1">
         <Each of={p.state().settings.tools.models}>
           {(m) => (
@@ -211,14 +207,7 @@ function modelList(
 }
 function ChatgptConnection(p: Props) {
   const view = () => p.state().settings.tools.chatgpt as ChatgptView;
-  let opened = "";
-  effect(() => {
-    const url = view().url;
-    if (url && url !== opened) {
-      opened = url;
-      openUrl(url).catch(() => {});
-    }
-  });
+  const fallback = view().url;
   return (
     <View class="gap-3">
       <If when={view().status === "none"}>
@@ -231,9 +220,12 @@ function ChatgptConnection(p: Props) {
         <Text class="text-foreground text-base">
           브라우저에서 로그인을 완료하면 앱으로 돌아와요.
         </Text>
-        {action("브라우저가 열리지 않았나요? 로그인 링크 다시 열기", () =>
-          openUrl(view().url ?? "").catch(() => {}),
-        )}
+        <If when={fallback}>
+          {hint("브라우저를 자동으로 열지 못했어요.")}
+          {action("로그인 링크 열기", () =>
+            openUrl(fallback ?? "").catch(() => {}),
+          )}
+        </If>
       </If>
       <If when={view().status === "connected"}>
         <Text class="text-foreground font-medium text-base">
@@ -267,7 +259,8 @@ function Settings(p: Props) {
     images = signal(false),
     engine = signal<Engine>(s.mode);
   const chatgptModel = signal(String(s.chatgpt_model ?? "")),
-    antigravityModel = signal(String(s.antigravity_model ?? ""));
+    antigravityModel = signal(String(s.antigravity_model ?? "")),
+    address = signal(String(s.base_url ?? ""));
   let profile = "";
   const text = (obj: any, key: string, label: string) =>
     field(label, String(obj[key] ?? ""), (v) => (obj[key] = v));
@@ -295,24 +288,31 @@ function Settings(p: Props) {
             [...presets, ["", "직접 입력"]],
             s.base_url,
             (v) => {
-              if (v) s.base_url = v;
+              if (v) {
+                s.base_url = v;
+                address.set(v);
+              }
             },
           )}
-          {text(s, "base_url", "서버 주소")}
+          {field("서버 주소", "", (v) => (s.base_url = v), false, false, address)}
           {text(s, "model", "모델 ID")}
           {field("API 키 · 선택", "", (v) => (s.mainKey = v), true)}
           {hint("키는 앱을 종료하거나 서버 주소를 바꾸면 지워집니다.")}
-          {action("저장된 서버의 모델 목록", () => p.send("models", "main"))}
+          {action("저장된 서버의 모델 목록", () => p.send("models", "server"))}
+          <If when={p.state().settings.tools.modelsEngine === "server"}>
           <Each of={p.state().settings.tools.models}>
             {(m) => <Text class="text-foreground">{String(m())}</Text>}
           </Each>
+          </If>
         </View>
       </If>
       <If when={engine() === "chatgpt"}>
         <View class="gap-3">
           <ChatgptConnection {...p} />
-          {action("ChatGPT 모델 목록 불러오기", () => p.send("models", "chatgpt"))}
-          {modelList(p, chatgptModel, (m) => {
+          {action("ChatGPT 모델 목록 불러오기", () =>
+            p.send("models", "chatgpt"),
+          )}
+          {modelList(p, () => "chatgpt", chatgptModel, (m) => {
             chatgptModel.set(m);
             s.chatgpt_model = m;
           })}
@@ -324,12 +324,12 @@ function Settings(p: Props) {
       <If when={engine() === "antigravity"}>
         <View class="gap-3">
           {hint(
-            "설치된 Antigravity CLI(`agy`)를 헤드리스 모드로 불러내 한 턴을 집필해요. 데스크톱에서만 작동하고, 먼저 터미널에서 `agy`로 로그인해야 해요. 도구 없이 글만 쓰도록 빈 폴더에서 실행해요.",
+            "설치된 Antigravity CLI(`agy`)를 헤드리스 모드로 불러내 한 턴을 집필해요. 데스크톱에서만 작동하고, 먼저 터미널에서 `agy`로 로그인해야 해요. 빈 폴더에서 글만 쓰도록 요청하지만 도구 권한은 CLI의 설정을 따라요. 확실히 막으려면 CLI 설정의 허용 규칙을 비워 두세요.",
           )}
           {action("Antigravity 모델 목록 불러오기", () =>
             p.send("models", "antigravity"),
           )}
-          {modelList(p, antigravityModel, (m) => {
+          {modelList(p, () => "antigravity", antigravityModel, (m) => {
             antigravityModel.set(m);
             s.antigravity_model = m;
           })}

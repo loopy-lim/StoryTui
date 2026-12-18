@@ -1116,6 +1116,7 @@ impl Store {
         };
         self.preview.set(String::new());
         let store = *self;
+        let surfaced = std::sync::atomic::AtomicBool::new(false);
         let (sink, events) = tokio::sync::mpsc::channel(32);
         self.spawn_session(async move {
             let worker = token.clone();
@@ -1132,6 +1133,7 @@ impl Store {
             });
             let result = story_runtime::pump_writer_events(events, task, |text| {
                 if stream && !token.is_cancelled() {
+                    surfaced.store(true, std::sync::atomic::Ordering::Relaxed);
                     store.preview.update(|draft| draft.push_str(&text));
                 }
             })
@@ -1140,7 +1142,10 @@ impl Store {
                 store.preview.set(String::new());
                 let command = result.unwrap_or_else(|_| story_runtime::failed(generation_id));
                 let transient = matches!(&command, EngineCommand::ProviderFailed { error, .. } if matches!(error.code.as_str(), "provider_timeout" | "provider_unavailable" | "provider_loading"));
-                let retry = transient && store.session.with(|slot| slot.as_mut().is_some_and(|s| s.automation.arm_retry(generation_id, std::time::Instant::now())));
+                // Text the player already saw is never regenerated behind their back.
+                let retry = transient
+                    && !surfaced.load(std::sync::atomic::Ordering::Relaxed)
+                    && store.session.with(|slot| slot.as_mut().is_some_and(|s| s.automation.arm_retry(generation_id, std::time::Instant::now())));
                 if retry {
                     store.view.update(|view| {
                         if let Some(loading) = view.as_mut().and_then(|v| v.loading.as_mut()) {

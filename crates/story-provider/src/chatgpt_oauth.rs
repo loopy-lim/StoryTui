@@ -10,6 +10,7 @@ use std::{
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -71,8 +72,10 @@ pub enum OAuthError {
     Timeout,
     #[error("denied: {0}")]
     Denied(String),
-    #[error("state mismatch")]
-    StateMismatch,
+    #[error("authorization revoked: sign in again")]
+    Revoked,
+    #[error("ChatGPT plan usage is no longer granted for this account")]
+    PlanWithdrawn,
     #[error("invalid id token: {0}")]
     Identity(String),
     #[error("protocol: {0}")]
@@ -215,70 +218,113 @@ pub async fn bind_callback() -> io::Result<(TcpListener, u16)> {
 }
 
 /// Serves exactly one callback. Unrelated requests (favicons, prefetches)
-/// get 404 and the listener keeps waiting; `state` is checked before anything
-/// is read from the query.
+/// and malformed or forged attempts are answered and ignored while the
+/// listener keeps waiting; each connection gets its own read deadline so a
+/// slow one cannot hold up the real callback. `state` is checked before
+/// anything else is read from the query, and repeated query keys are refused.
 pub async fn wait_for_callback(
     listener: TcpListener,
     pending: &PendingAuth,
     timeout: Duration,
 ) -> Result<Callback, OAuthError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<CallbackOutcome>(1);
+    let gates = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(OAuthError::Timeout);
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => return Err(OAuthError::Io(error)),
+                };
+                let permit = gates.clone().try_acquire_owned();
+                let tx = tx.clone();
+                let pending = pending.clone();
+                tokio::spawn(async move {
+                    let outcome = match permit {
+                        Ok(_permit) => handle_connection(stream, &pending).await,
+                        Err(_) => {
+                            let mut stream = stream;
+                            respond(&mut stream, 503, "text/plain", "Busy").await;
+                            CallbackOutcome::Ignored
+                        }
+                    };
+                    let _ = tx.send(outcome).await;
+                });
+            }
+            outcome = rx.recv() => match outcome {
+                Some(CallbackOutcome::Success(callback)) => return Ok(callback),
+                Some(CallbackOutcome::Denied(error)) => return Err(OAuthError::Denied(error)),
+                Some(CallbackOutcome::Ignored) | None => {}
+            },
+            () = tokio::time::sleep_until(deadline) => return Err(OAuthError::Timeout),
         }
-        let (mut stream, _) = tokio::select! {
-            accepted = listener.accept() => accepted.map_err(OAuthError::Io)?,
-            () = tokio::time::sleep(remaining) => return Err(OAuthError::Timeout),
-        };
-        let Some(target) = read_request_target(&mut stream).await else {
-            continue;
-        };
-        let (path, query) = split_target(&target);
-        if path != CALLBACK_PATH {
-            respond(&mut stream, 404, "text/plain", "Not found").await;
-            continue;
-        }
-        let query = parse_query(&query);
-        if query.get("state") != Some(&pending.state) {
-            respond(&mut stream, 400, "text/plain", "Bad request").await;
-            return Err(OAuthError::StateMismatch);
-        }
-        if let Some(error) = query.get("error") {
-            respond(&mut stream, 200, "text/html; charset=utf-8", CALLBACK_PAGE).await;
-            return Err(OAuthError::Denied(error.clone()));
-        }
-        let Some(code) = query.get("code").filter(|c| !c.is_empty()) else {
-            return Err(OAuthError::Protocol("callback without code".into()));
-        };
-        respond(&mut stream, 200, "text/html; charset=utf-8", CALLBACK_PAGE).await;
-        return Ok(Callback {
-            code: code.clone(),
-            client_id: query.get("client_id").cloned(),
-        });
     }
 }
 
-async fn read_request_target(stream: &mut TcpStream) -> Option<String> {
+const MAX_CONNECTIONS: usize = 8;
+const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum CallbackOutcome {
+    Success(Callback),
+    Denied(String),
+    Ignored,
+}
+
+async fn handle_connection(mut stream: TcpStream, pending: &PendingAuth) -> CallbackOutcome {
+    let read = tokio::time::timeout(CONNECTION_READ_TIMEOUT, read_request_line(&mut stream));
+    let Ok(Ok(Some((method, target)))) = read.await else {
+        return CallbackOutcome::Ignored;
+    };
+    let (path, query) = split_target(&target);
+    if path != CALLBACK_PATH {
+        respond(&mut stream, 404, "text/plain", "Not found").await;
+        return CallbackOutcome::Ignored;
+    }
+    let Ok(query) = parse_query(&query) else {
+        respond(&mut stream, 400, "text/plain", "Bad request").await;
+        return CallbackOutcome::Ignored;
+    };
+    if query.get("state") != Some(&pending.state) {
+        respond(&mut stream, 400, "text/plain", "Bad request").await;
+        return CallbackOutcome::Ignored;
+    }
+    if let Some(error) = query.get("error") {
+        respond(&mut stream, 200, "text/html; charset=utf-8", CALLBACK_PAGE).await;
+        return CallbackOutcome::Denied(error.clone());
+    }
+    let Some(code) = query.get("code").filter(|code| !code.is_empty()) else {
+        respond(&mut stream, 400, "text/plain", "Bad request").await;
+        return CallbackOutcome::Ignored;
+    };
+    if method != "GET" {
+        respond(&mut stream, 405, "text/plain", "Method not allowed").await;
+        return CallbackOutcome::Ignored;
+    }
+    respond(&mut stream, 200, "text/html; charset=utf-8", CALLBACK_PAGE).await;
+    CallbackOutcome::Success(Callback {
+        code: code.clone(),
+        client_id: query.get("client_id").cloned(),
+    })
+}
+
+/// Reads one request line (`METHOD target`) within the connection deadline.
+async fn read_request_line(stream: &mut TcpStream) -> std::io::Result<Option<(String, String)>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
-            .await
-            .ok()?
-            .ok()?;
+        let n = stream.read(&mut chunk).await?;
         if n == 0 || buf.len() + n > MAX_REQUEST_BYTES {
-            return None;
+            return Ok(None);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..pos]);
-            return head
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .map(str::to_owned);
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            let mut parts = line.split_whitespace();
+            return Ok(match (parts.next(), parts.next()) {
+                (Some(method), Some(target)) => Some((method.to_owned(), target.to_owned())),
+                _ => None,
+            });
         }
     }
 }
@@ -287,7 +333,10 @@ async fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: 
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
-        _ => "Not Found",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        503 => "Service Unavailable",
+        _ => "OK",
     };
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -305,15 +354,18 @@ fn split_target(target: &str) -> (String, String) {
     }
 }
 
-fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
-    query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+fn parse_query(query: &str) -> Result<std::collections::BTreeMap<String, String>, ()> {
+    let mut pairs = std::collections::BTreeMap::new();
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (percent_decode(key), percent_decode(value)),
             None => (percent_decode(pair), String::new()),
-        })
-        .collect()
+        };
+        if pairs.insert(key, value).is_some() {
+            return Err(());
+        }
+    }
+    Ok(pairs)
 }
 
 fn percent_encode(value: &str) -> String {
@@ -609,18 +661,28 @@ pub async fn validate_id_token(
     }
     let jwks_uri = discover_jwks_uri(endpoints, http).await?;
     let jwks: Jwks = fetch_json(http, &jwks_uri, "jwks").await?;
-    let key = jwks
+    let mut rsa_keys = jwks
         .keys
         .iter()
-        .filter(|k| k.kty == "RSA" && !k.n.is_empty() && !k.e.is_empty())
-        .find(|k| header.kid.as_deref() == Some(k.kid.as_str()))
-        .or_else(|| jwks.keys.iter().find(|k| k.kty == "RSA"))
-        .ok_or_else(|| OAuthError::Identity("no RSA key in JWKS".into()))?;
+        .filter(|k| k.kty == "RSA" && !k.n.is_empty() && !k.e.is_empty());
+    // A `kid` must match exactly; without one only a single-key set is trusted.
+    let key = match header.kid.as_deref() {
+        Some(kid) => rsa_keys.find(|k| k.kid == kid),
+        None => match (rsa_keys.next(), rsa_keys.next()) {
+            (only, None) => only,
+            _ => None,
+        },
+    }
+    .ok_or_else(|| OAuthError::Identity("no matching key in JWKS".into()))?;
     let decoding = jsonwebtoken::DecodingKey::from_rsa_components(&key.n, &key.e)
         .map_err(|e| OAuthError::Identity(e.to_string()))?;
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
     validation.set_issuer(&[endpoints.issuer.as_str()]);
     validation.set_audience(&[audience]);
+    validation.required_spec_claims = ["exp", "iss", "aud"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     validation.leeway = 60;
     let token = jsonwebtoken::decode::<IdClaims>(id_token, &decoding, &validation)
         .map_err(|e| OAuthError::Identity(e.to_string()))?;
@@ -716,13 +778,40 @@ async fn read_body(response: reqwest::Response, what: &str) -> Result<String, OA
     Ok(body)
 }
 
-/// Supplies a valid bearer token to the Responses API, refreshing and
-/// persisting (owner-only) when the cached one is within the skew window or
-/// was just handed out (the provider only asks twice for one request after a
-/// 401, so the second ask means the server rejected it).
+static AUTH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AUTHORIZATIONS: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+pub fn auth_epoch() -> u64 {
+    AUTH_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Retires every token source and in-memory credential issued before now
+/// (sign-out, or a new sign-in over an old one). Returns the new epoch.
+pub fn invalidate_authorizations() -> u64 {
+    AUTH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Runs `work` while no credential write or sign-out is in flight, so a
+/// refresh that began before a sign-out can never restore the file.
+pub async fn with_authorizations<T>(work: impl FnOnce() -> T) -> T {
+    let _guard = AUTHORIZATIONS
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    work()
+}
+
+/// Supplies the bearer token for the Responses API from one shared
+/// credential record. Cached tokens are reused until the skew window; a
+/// refresh is forced only by expiry or by the server rejecting a token.
+#[derive(Clone)]
 pub struct TokenSource {
+    inner: Arc<TokenSourceInner>,
+}
+
+struct TokenSourceInner {
     credentials: tokio::sync::Mutex<Credentials>,
-    handed_out: tokio::sync::Mutex<Option<String>>,
+    epoch: u64,
     path: PathBuf,
     endpoints: OAuthEndpoints,
     http: reqwest::Client,
@@ -736,34 +825,83 @@ impl TokenSource {
         http: reqwest::Client,
     ) -> Self {
         Self {
-            credentials: tokio::sync::Mutex::new(credentials),
-            handed_out: tokio::sync::Mutex::new(None),
-            path,
-            endpoints,
-            http,
+            inner: Arc::new(TokenSourceInner {
+                credentials: tokio::sync::Mutex::new(credentials),
+                epoch: auth_epoch(),
+                path,
+                endpoints,
+                http,
+            }),
         }
     }
 
+    /// The cached token, refreshed when it is within the skew window.
     pub async fn access_token(&self) -> Result<String, OAuthError> {
-        let mut guard = self.credentials.lock().await;
-        let rejected = {
-            let handed_out = self.handed_out.lock().await;
-            handed_out.as_deref() == Some(guard.access_token.as_str())
-        };
-        if rejected || guard.expires_within(unix_now(), EXPIRY_SKEW_S) {
-            let mut refreshed = guard.clone();
-            refresh(&mut refreshed, &self.endpoints, &self.http).await?;
-            if let Err(error) = refreshed.save(&self.path) {
-                tracing::warn!(%error, "chatgpt credentials not persisted after refresh");
-            }
-            *guard = refreshed;
+        let _authorizations = self.lock_live().await?;
+        let mut credentials = self.inner.credentials.lock().await;
+        if credentials.expires_within(unix_now(), EXPIRY_SKEW_S) {
+            self.refresh_locked(&mut credentials).await?;
         }
-        *self.handed_out.lock().await = Some(guard.access_token.clone());
-        Ok(guard.access_token.clone())
+        Ok(credentials.access_token.clone())
+    }
+
+    /// Called after the server rejected `rejected`: refreshes only while that
+    /// is still the cached token, so concurrent requests share one refresh.
+    pub async fn refresh_after_rejection(&self, rejected: &str) -> Result<String, OAuthError> {
+        let _authorizations = self.lock_live().await?;
+        let mut credentials = self.inner.credentials.lock().await;
+        if credentials.access_token == rejected {
+            self.refresh_locked(&mut credentials).await?;
+        }
+        Ok(credentials.access_token.clone())
+    }
+
+    async fn lock_live(&self) -> Result<tokio::sync::MutexGuard<'static, ()>, OAuthError> {
+        let guard = AUTHORIZATIONS
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        if self.inner.epoch != auth_epoch() {
+            return Err(OAuthError::Revoked);
+        }
+        Ok(guard)
+    }
+
+    async fn refresh_locked(&self, credentials: &mut Credentials) -> Result<(), OAuthError> {
+        let source = &self.inner;
+        let previous = credentials.clone();
+        let mut refreshed = previous.clone();
+        refresh(&mut refreshed, &source.endpoints, &source.http).await?;
+        if refreshed.id_token != previous.id_token {
+            let identity = validate_id_token(
+                &refreshed.id_token,
+                &refreshed.client_id,
+                None,
+                &source.endpoints,
+                &source.http,
+            )
+            .await?;
+            if identity.subject != previous.subject {
+                return Err(OAuthError::Identity(
+                    "refreshed id token names another account".into(),
+                ));
+            }
+        }
+        if !refreshed.sharing_enabled() {
+            return Err(OAuthError::PlanWithdrawn);
+        }
+        if source.epoch != auth_epoch() {
+            return Err(OAuthError::Revoked);
+        }
+        if let Err(error) = refreshed.save(&source.path) {
+            tracing::warn!(%error, "chatgpt credentials not persisted after refresh");
+        }
+        *credentials = refreshed;
+        Ok(())
     }
 
     pub async fn snapshot(&self) -> Credentials {
-        self.credentials.lock().await.clone()
+        self.inner.credentials.lock().await.clone()
     }
 }
 
@@ -772,8 +910,21 @@ impl crate::responses::AccessTokenSource for TokenSource {
     async fn access_token(&self) -> Result<String, story_model::ProviderError> {
         TokenSource::access_token(self)
             .await
-            .map_err(|e| story_model::ProviderError::Unavailable(e.to_string()))
+            .map_err(provider_error)
     }
+
+    async fn refreshed_after_rejection(
+        &self,
+        rejected: &str,
+    ) -> Result<String, story_model::ProviderError> {
+        TokenSource::refresh_after_rejection(self, rejected)
+            .await
+            .map_err(provider_error)
+    }
+}
+
+fn provider_error(error: OAuthError) -> story_model::ProviderError {
+    story_model::ProviderError::Unavailable(error.to_string())
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -811,7 +962,7 @@ mod tests {
         let endpoints = OAuthEndpoints::default();
         let first = pending.authorize_url("urn:uuid:h", None, None, &endpoints);
         assert!(first.starts_with("https://auth.openai.com/api/accounts/authorize?"));
-        let query = parse_query(first.split_once('?').unwrap().1);
+        let query = parse_query(first.split_once('?').unwrap().1).unwrap();
         assert_eq!(query["client_id"], "dynamic_agent_client");
         assert_eq!(query["agent_name_hint"], "StoryTUI");
         assert_eq!(query["redirect_uri"], "http://127.0.0.1:1455/auth/callback");
@@ -837,7 +988,7 @@ mod tests {
             Some(&previous),
             &endpoints,
         );
-        let query = parse_query(again.split_once('?').unwrap().1);
+        let query = parse_query(again.split_once('?').unwrap().1).unwrap();
         assert_eq!(query["client_id"], "oaiapp_abc");
         assert!(!query.contains_key("agent_name_hint"));
         assert_eq!(query["id_token_hint"], "idt");

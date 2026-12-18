@@ -135,15 +135,26 @@ pub async fn run_stage(
             Err(ProviderError::Cancelled) => EngineCommand::CancelGeneration { generation_id },
             Err(error) => {
                 let (code, title) = match error {
+                    ProviderError::Unavailable(detail) if detail.starts_with("authorization revoked") => {
+                        ("provider_signed_out", "로그인이 해제되었어요")
+                    }
                     ProviderError::Unavailable(_) => ("provider_unavailable", "모델 서버에 연결할 수 없어요"),
                     ProviderError::Loading(_) => ("provider_loading", "모델을 불러오는 중이에요"),
                     ProviderError::Timeout { .. } => ("provider_timeout", "모델 응답 시간이 초과됐어요"),
                     ProviderError::InvalidGeneration(_) => ("invalid_generation", "모델 응답 형식을 이해하지 못했어요"),
                     ProviderError::Protocol(_) => ("provider_protocol", "모델 서버의 응답을 확인해 주세요"),
                     ProviderError::UnsupportedCapability(_) => ("provider_unsupported", "이 모델이 지원하지 않는 작업이에요"),
+                    ProviderError::Quota { .. } => ("provider_quota", "구독 사용량 한도에 도달했어요"),
                     ProviderError::Cancelled => unreachable!(),
                 };
-                EngineCommand::ProviderFailed { generation_id, error: DomainErrorView { code: code.into(), title_ko: title.into(), message_ko: "모델 연결과 설정을 확인하고 다시 시도해 주세요.".into(), recoverable: true } }
+                let message_ko = if code == "provider_quota" {
+                    "구독의 사용량이 모두 닳았거나 플랜 사용이 꺼졌어요. 잠시 뒤 다시 시도하거나 설정에서 다른 엔진을 선택해 주세요."
+                } else if code == "provider_signed_out" {
+                    "설정에서 계정을 다시 연결한 뒤 이어가 주세요."
+                } else {
+                    "모델 연결과 설정을 확인하고 다시 시도해 주세요."
+                };
+                EngineCommand::ProviderFailed { generation_id, error: DomainErrorView { code: code.into(), title_ko: title.into(), message_ko: message_ko.into(), recoverable: true } }
             }
         }
     }

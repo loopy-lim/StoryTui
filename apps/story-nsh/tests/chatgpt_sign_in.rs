@@ -80,15 +80,19 @@ async fn browser_get(port: u16, target: &str) -> String {
 }
 
 type Reports = Arc<Mutex<Vec<Connection>>>;
-
-fn spawn_sign_in(
-    endpoints: &ChatgptOAuthEndpoints,
-) -> (
-    tokio::task::JoinHandle<()>,
+type Opened = Arc<Mutex<Vec<String>>>;
+type SignInRun = (
+    std::thread::JoinHandle<()>,
     mpsc::Receiver<Connection>,
     Reports,
-) {
+    Opened,
+);
+
+/// Runs one sign-in on its own thread (the platform opener's future is not
+/// `Send`), recording what the opener was asked to open and how it answered.
+fn spawn_sign_in(endpoints: &ChatgptOAuthEndpoints, browser_opens: bool) -> SignInRun {
     let reports: Reports = Arc::default();
+    let opened: Opened = Arc::default();
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let progress = {
@@ -98,11 +102,20 @@ fn spawn_sign_in(
             tx.lock().unwrap().send(connection).unwrap();
         }
     };
+    let opener: chatgpt::UrlOpener = {
+        let opened = opened.clone();
+        Arc::new(move |url: String| {
+            opened.lock().unwrap().push(url.clone());
+            Box::pin(async move { browser_opens })
+        })
+    };
     let endpoints = endpoints.clone();
-    let task = tokio::spawn(async move {
-        chatgpt::sign_in_with(&endpoints, progress).await;
+    let task = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(chatgpt::sign_in_with(&endpoints, progress, opener));
     });
-    (task, rx, reports)
+    (task, rx, reports, opened)
 }
 
 async fn wait_pending(rx: &mpsc::Receiver<Connection>) -> Connection {
@@ -124,8 +137,13 @@ fn sign_in_handles_denied_consent_then_registers_and_reauthorizes() {
 }
 
 async fn denied_consent_keeps_nothing() {
-    let (task, rx, reports) = spawn_sign_in(&ChatgptOAuthEndpoints::default());
+    let (task, rx, reports, opened) = spawn_sign_in(&ChatgptOAuthEndpoints::default(), false);
     let pending = wait_pending(&rx).await;
+    assert!(
+        pending.url.is_some(),
+        "when the browser did not open, the URL is handed to the screen"
+    );
+    assert_eq!(opened.lock().unwrap().len(), 1);
     let query = query_of(pending.url.as_deref().unwrap());
     browser_get(
         port_of(&query["redirect_uri"]),
@@ -135,9 +153,13 @@ async fn denied_consent_keeps_nothing() {
         ),
     )
     .await;
-    task.await.unwrap();
+    task.join().unwrap();
     let done = reports.lock().unwrap().last().cloned().unwrap();
     assert_eq!(done.status, Status::Error, "{done:?}");
+    assert!(
+        done.url.is_none(),
+        "the authorize URL leaves the screen once the attempt ends"
+    );
     assert!(done.error.as_deref().unwrap().contains("허용되지 않았어요"));
     assert!(chatgpt::credentials().is_none());
     assert!(story_provider::ChatgptRegistration::load(&chatgpt::client_path_for_tests()).is_none());
@@ -169,16 +191,15 @@ async fn registers_then_reauthorizes() {
         ..ChatgptOAuthEndpoints::default()
     };
 
-    let (first, rx, reports) = spawn_sign_in(&endpoints);
+    let (first, rx, reports, opened) = spawn_sign_in(&endpoints, true);
     let pending = wait_pending(&rx).await;
-    let query = query_of(pending.url.as_deref().unwrap());
     assert!(
-        pending
-            .url
-            .as_deref()
-            .unwrap()
-            .starts_with(&endpoints.authorize)
+        pending.url.is_none(),
+        "the browser opened; the URL stays out of the UI"
     );
+    let url = opened.lock().unwrap().first().cloned().unwrap();
+    let query = query_of(&url);
+    assert!(url.starts_with(&endpoints.authorize));
     assert_eq!(query["client_id"], "dynamic_agent_client");
     assert_eq!(query["agent_name_hint"], "StoryTUI");
     assert!(query["ext_agent_host_id"].starts_with("urn%3Auuid%3A"));
@@ -206,7 +227,7 @@ async fn registers_then_reauthorizes() {
     .await;
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     assert!(page.contains("StoryTUI"));
-    first.await.unwrap();
+    first.join().unwrap();
     let done = reports.lock().unwrap().last().cloned().unwrap();
     assert_eq!(done.status, Status::Connected, "{done:?}");
     assert_eq!(done.email.as_deref(), Some("user@example.com"));
@@ -215,9 +236,10 @@ async fn registers_then_reauthorizes() {
     assert_eq!(stored.client_id, "oaiapp_1");
     assert_eq!(stored.access_token, "at-1");
 
-    let (second, rx, reports) = spawn_sign_in(&endpoints);
-    let pending = wait_pending(&rx).await;
-    let query = query_of(pending.url.as_deref().unwrap());
+    let (second, rx, reports, opened) = spawn_sign_in(&endpoints, true);
+    wait_pending(&rx).await;
+    let url = opened.lock().unwrap().first().cloned().unwrap();
+    let query = query_of(&url);
     assert_eq!(query["client_id"], "oaiapp_1");
     assert!(!query.contains_key("agent_name_hint"));
     assert_eq!(query["id_token_hint"], stored.id_token);
@@ -239,7 +261,7 @@ async fn registers_then_reauthorizes() {
         &format!("/auth/callback?code=code-2&state={}", query["state"]),
     )
     .await;
-    second.await.unwrap();
+    second.join().unwrap();
     let done = reports.lock().unwrap().last().cloned().unwrap();
     assert_eq!(done.status, Status::Connected, "{done:?}");
     let stored = chatgpt::credentials().unwrap();

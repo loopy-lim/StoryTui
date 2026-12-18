@@ -2270,6 +2270,7 @@ fn provider_error_view(error: ProviderError) -> DomainErrorView {
         ProviderError::Protocol(_) => ("provider_protocol", "모델 서버 응답 오류"),
         ProviderError::Timeout { .. } => ("provider_timeout", "모델 응답 시간 초과"),
         ProviderError::Cancelled => ("provider_cancelled", "생성을 취소했습니다"),
+        ProviderError::Quota { .. } => ("provider_quota", "구독 사용량 한도 도달"),
         ProviderError::UnsupportedCapability(_) => {
             ("provider_unsupported", "지원하지 않는 모델 기능")
         }
@@ -2309,6 +2310,7 @@ fn provider_failure_stage(error: &ProviderError) -> &'static str {
         ProviderError::InvalidGeneration(_) => "assistant_contract_unknown",
         ProviderError::Timeout { .. } => "request_timeout",
         ProviderError::Unavailable(_) | ProviderError::Loading(_) => "provider_unavailable",
+        ProviderError::Quota { .. } => "provider_quota",
         ProviderError::Cancelled => "cancelled",
         ProviderError::Protocol(_) => "http_protocol",
         ProviderError::UnsupportedCapability(_) => "unsupported_capability",

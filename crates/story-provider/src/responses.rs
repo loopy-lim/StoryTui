@@ -4,8 +4,9 @@
 //! The route departs from chat-completions in ways the server enforces:
 //! system messages travel as the top-level `instructions` string (explicit
 //! system items in `input` are rejected), sampling and bookkeeping fields
-//! (`temperature`, `max_output_tokens`, `store`, `previous_response_id`, ...)
-//! are omitted, and the stream terminates with `response.completed` instead
+//! (`temperature`, `max_output_tokens`, `previous_response_id`, ...) are
+//! omitted, `store` is pinned to `false`, and the stream terminates with
+//! `response.completed` instead
 //! of a `[DONE]` sentinel. Every request is streamed; the non-streaming trait
 //! methods drain the stream internally.
 
@@ -91,6 +92,14 @@ impl Default for ResponsesConfig {
 #[async_trait]
 pub trait AccessTokenSource: Send + Sync {
     async fn access_token(&self) -> Result<String, ProviderError>;
+
+    /// The server answered 401 to `rejected`. Returns a token that differs
+    /// from it when the source can issue one; implementations that cannot
+    /// tell simply hand out their current token again.
+    async fn refreshed_after_rejection(&self, rejected: &str) -> Result<String, ProviderError> {
+        let _ = rejected;
+        self.access_token().await
+    }
 }
 
 /// OpenAI Responses API provider backed by a ChatGPT-plan access token.
@@ -179,7 +188,11 @@ impl ResponsesApiProvider {
             if response.status() != StatusCode::UNAUTHORIZED || refreshed {
                 return Ok(response);
             }
-            token = self.current_token().await?;
+            token = self
+                .tokens
+                .refreshed_after_rejection(&token)
+                .await
+                .map_err(AttemptFailure::Fatal)?;
             refreshed = true;
         }
     }
@@ -190,10 +203,11 @@ impl ResponsesApiProvider {
         cancel: &CancellationToken,
         sink: Option<&Sender<WriterEvent>>,
         emitted: &mut bool,
-        on_text: F,
+        on_text: &mut F,
+        extractor: &mut NarrationStreamExtractor,
     ) -> Result<StreamOutcome, AttemptFailure>
     where
-        F: FnMut(&str) -> String,
+        F: FnMut(&str, &mut NarrationStreamExtractor) -> String,
     {
         let url = self.responses_url();
         let response = self
@@ -212,7 +226,7 @@ impl ResponsesApiProvider {
         if !status.is_success() {
             return Err(AttemptFailure::ServerError(status.as_u16()));
         }
-        self.pump_stream(response, cancel, sink, emitted, on_text)
+        self.pump_stream(response, cancel, sink, emitted, on_text, extractor)
             .await
     }
 
@@ -227,10 +241,11 @@ impl ResponsesApiProvider {
         cancel: &CancellationToken,
         sink: Option<&Sender<WriterEvent>>,
         emitted: &mut bool,
-        mut on_text: F,
+        on_text: &mut F,
+        extractor: &mut NarrationStreamExtractor,
     ) -> Result<StreamOutcome, AttemptFailure>
     where
-        F: FnMut(&str) -> String,
+        F: FnMut(&str, &mut NarrationStreamExtractor) -> String,
     {
         let mut stream = response.bytes_stream();
         let mut parser = SseParser::new();
@@ -260,7 +275,7 @@ impl ResponsesApiProvider {
                                     continue;
                                 };
                                 full_text.push_str(&delta);
-                                let visible = on_text(&delta);
+                                let visible = on_text(&delta, extractor);
                                 if !visible.is_empty()
                                     && let Some(sink) = sink
                                 {
@@ -284,9 +299,14 @@ impl ResponsesApiProvider {
                                     .and_then(|response| response.error)
                                     .and_then(|error| error.code)
                                     .unwrap_or_else(|| "unknown".to_string());
-                                return Err(AttemptFailure::Fatal(ProviderError::Unavailable(
-                                    format!("response.failed:{code}"),
-                                )));
+                                // Plan-usage refusals are not connection
+                                // trouble: retrying spends nothing but time.
+                                let error = if code.starts_with("subscription_sharing_") {
+                                    ProviderError::Quota { scope: code }
+                                } else {
+                                    ProviderError::Unavailable(format!("response.failed:{code}"))
+                                };
+                                return Err(AttemptFailure::Fatal(error));
                             }
                             EVENT_INCOMPLETE => {
                                 let reason = event
@@ -337,7 +357,7 @@ impl ResponsesApiProvider {
         mut on_text: F,
     ) -> Result<StreamOutcome, ProviderError>
     where
-        F: FnMut(&str) -> String,
+        F: FnMut(&str, &mut NarrationStreamExtractor) -> String,
     {
         let timeout = Duration::from_millis(self.config.request_timeout_ms);
         let mut schema_suppressed = false;
@@ -351,9 +371,19 @@ impl ResponsesApiProvider {
                 !schema_suppressed && spec.schema.is_some() && self.structured_enabled();
             let body = spec.build(with_schema);
             let mut emitted = false;
+            // A fresh extractor per attempt: one that stopped mid-JSON on a
+            // failed try must not color the next.
+            let mut extractor = NarrationStreamExtractor::new();
             let attempt = tokio::time::timeout(
                 timeout,
-                self.attempt(&body, cancel, sink, &mut emitted, &mut on_text),
+                self.attempt(
+                    &body,
+                    cancel,
+                    sink,
+                    &mut emitted,
+                    &mut on_text,
+                    &mut extractor,
+                ),
             );
             let failure = tokio::select! {
                 biased;
@@ -768,32 +798,37 @@ impl LlmProvider for ResponsesApiProvider {
 
     async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
         let url = self.models_url();
-        let probe = tokio::time::timeout(
-            Duration::from_millis(PROBE_TIMEOUT_MS),
-            self.send_authenticated(|client, token| client.get(&url).bearer_auth(token)),
-        )
-        .await;
-        let response = match probe {
-            Ok(Ok(response)) => response,
-            Ok(Err(failure)) => {
-                return Err(failure.into_provider_error(PROBE_TIMEOUT_MS));
+        let fetch = async {
+            let response = self
+                .send_authenticated(|client, token| client.get(&url).bearer_auth(token))
+                .await?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(AttemptFailure::Unauthorized);
             }
-            Err(_elapsed) => {
-                return Err(ProviderError::Timeout {
-                    ms: PROBE_TIMEOUT_MS,
-                });
+            if !status.is_success() {
+                return Err(AttemptFailure::Fatal(ProviderError::Protocol(format!(
+                    "HTTP {}",
+                    status.as_u16()
+                ))));
             }
+            let listing: ModelsResponse = response.json().await.map_err(|error| {
+                AttemptFailure::Transport(ProviderError::Protocol(format!(
+                    "models response decode failed: {error}"
+                )))
+            })?;
+            Ok::<_, AttemptFailure>(listing)
         };
-        let status = response.status();
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(AttemptFailure::Unauthorized.into_provider_error(PROBE_TIMEOUT_MS));
-        }
-        if !status.is_success() {
-            return Err(ProviderError::Protocol(format!("HTTP {}", status.as_u16())));
-        }
-        let listing: ModelsResponse = response.json().await.map_err(|error| {
-            ProviderError::Protocol(format!("models response decode failed: {error}"))
-        })?;
+        let listing =
+            match tokio::time::timeout(Duration::from_millis(PROBE_TIMEOUT_MS), fetch).await {
+                Ok(Ok(listing)) => listing,
+                Ok(Err(failure)) => return Err(failure.into_provider_error(PROBE_TIMEOUT_MS)),
+                Err(_elapsed) => {
+                    return Err(ProviderError::Timeout {
+                        ms: PROBE_TIMEOUT_MS,
+                    });
+                }
+            };
         Ok(listing
             .models
             .into_iter()
@@ -815,7 +850,7 @@ impl LlmProvider for ResponsesApiProvider {
             TURN_SCHEMA_NAME,
         );
         let summary = self
-            .stream_with_retries(&spec, &cancel, None, |_| String::new())
+            .stream_with_retries(&spec, &cancel, None, |_, _| String::new())
             .await?;
         let mut draft = parse_turn(&request, &summary.full_text)?.draft;
         if draft.usage.is_none() {
@@ -842,7 +877,7 @@ impl LlmProvider for ResponsesApiProvider {
             DIRECTOR_SCHEMA_NAME,
         );
         let summary = self
-            .stream_with_retries(&spec, &cancel, None, |_| String::new())
+            .stream_with_retries(&spec, &cancel, None, |_, _| String::new())
             .await?;
         parse_director_plan(&summary.full_text)
     }
@@ -860,7 +895,7 @@ impl LlmProvider for ResponsesApiProvider {
             TURN_SCHEMA_NAME,
         );
         let summary = self
-            .stream_with_retries(&spec, &cancel, Some(&sink), str::to_owned)
+            .stream_with_retries(&spec, &cancel, Some(&sink), |delta, _| delta.to_owned())
             .await?;
         let finish_reason = Some(FINISH_STOP.to_string());
         let _ = sink.try_send(WriterEvent::Done {
@@ -893,9 +928,10 @@ impl LlmProvider for ResponsesApiProvider {
             request.json_schema.as_ref(),
             TURN_SCHEMA_NAME,
         );
-        let mut extractor = NarrationStreamExtractor::new();
         let summary = self
-            .stream_with_retries(&spec, &cancel, Some(&sink), |delta| extractor.feed(delta))
+            .stream_with_retries(&spec, &cancel, Some(&sink), |delta, extractor| {
+                extractor.feed(delta)
+            })
             .await?;
         let _ = sink.try_send(WriterEvent::Done {
             usage: summary.usage.clone(),
@@ -926,7 +962,7 @@ impl LlmProvider for ResponsesApiProvider {
             TURN_SCHEMA_NAME,
         );
         let summary = self
-            .stream_with_retries(&spec, &cancel, None, |_| String::new())
+            .stream_with_retries(&spec, &cancel, None, |_, _| String::new())
             .await?;
         finish_translation(summary)
     }
@@ -944,7 +980,7 @@ impl LlmProvider for ResponsesApiProvider {
             TURN_SCHEMA_NAME,
         );
         let summary = self
-            .stream_with_retries(&spec, &cancel, Some(&sink), str::to_owned)
+            .stream_with_retries(&spec, &cancel, Some(&sink), |delta, _| delta.to_owned())
             .await?;
         let _ = sink.try_send(WriterEvent::Done {
             usage: summary.usage.clone(),

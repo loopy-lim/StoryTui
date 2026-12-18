@@ -31,9 +31,10 @@ pub use builtin::{
 pub use chatgpt_oauth::{
     APP_NAME as CHATGPT_APP_NAME, Credentials as ChatgptCredentials, MANAGE_USAGE_URL,
     OAuthEndpoints as ChatgptOAuthEndpoints, OAuthError, PendingAuth,
-    Registration as ChatgptRegistration, TokenSource as ChatgptTokenSource, bind_callback,
-    exchange_code, load_or_create_host_id, refresh as refresh_chatgpt_credentials,
-    registration_from_callback, validate_id_token, wait_for_callback,
+    Registration as ChatgptRegistration, TokenSource as ChatgptTokenSource, auth_epoch,
+    bind_callback, exchange_code, invalidate_authorizations, load_or_create_host_id,
+    refresh as refresh_chatgpt_credentials, registration_from_callback, validate_id_token,
+    wait_for_callback, with_authorizations,
 };
 pub use config::{MaxTokensField, ProviderConfig, StructuredOutputMode};
 pub use mock::{MockProvider, MockResponse};

@@ -24,4 +24,5 @@ test("settings connect ChatGPT, Antigravity and a Z.ai server without leaving th
   await app.press("label:서버 프리셋 Z.ai GLM");
   expect(app.count("text:/^Z\\.ai GLM$/")).toBeGreaterThan(0);
   await app.waitFor("서버 주소");
+  expect(app.value("label:서버 주소")).toBe("https://api.z.ai/api/paas/v4");
 });

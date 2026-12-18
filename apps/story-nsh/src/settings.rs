@@ -560,7 +560,7 @@ pub fn build_engine(settings: &Settings) -> Result<std::sync::Arc<dyn LlmProvide
             };
             ResponsesApiProvider::new(
                 config,
-                std::sync::Arc::new(crate::chatgpt::token_source(credentials)),
+                std::sync::Arc::new(crate::chatgpt::shared_token_source(credentials)),
             )
             .map(|provider| std::sync::Arc::new(provider) as std::sync::Arc<dyn LlmProvider>)
             .map_err(|e| e.to_string())
@@ -586,9 +586,15 @@ pub fn build_engine(settings: &Settings) -> Result<std::sync::Arc<dyn LlmProvide
 type ModelListing =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send>>;
 
-/// Lists the models the active engine can serve, before any is selected.
-pub fn list_models(settings: &Settings) -> Result<ModelListing, String> {
-    if settings.mode == "antigravity" {
+/// Lists the models `engine` can serve, before any is selected. The engine
+/// comes from the screen, which may differ from the saved settings.
+pub fn list_models(settings: &Settings, engine: &str) -> Result<ModelListing, String> {
+    if !MODES.iter().any(|(id, _)| *id == engine) {
+        return Err("알 수 없는 엔진이에요.".into());
+    }
+    let mut draft = settings.clone();
+    draft.mode = engine.to_owned();
+    if engine == "antigravity" {
         let program = AntigravityConfig::default().program;
         return Ok(Box::pin(async move {
             story_provider::antigravity_models(program)
@@ -596,18 +602,18 @@ pub fn list_models(settings: &Settings) -> Result<ModelListing, String> {
                 .map_err(|e| antigravity_hint(e.to_string()))
         }));
     }
-    let provider = if settings.mode == "chatgpt" {
+    let provider = if engine == "chatgpt" {
         let credentials = crate::chatgpt::credentials().ok_or_else(|| {
             "ChatGPT에 로그인하지 않았어요. 설정에서 'ChatGPT로 계속하기'를 눌러주세요.".to_owned()
         })?;
         ResponsesApiProvider::new(
             ResponsesConfig::default(),
-            std::sync::Arc::new(crate::chatgpt::token_source(credentials)),
+            std::sync::Arc::new(crate::chatgpt::shared_token_source(credentials)),
         )
         .map(|provider| std::sync::Arc::new(provider) as std::sync::Arc<dyn LlmProvider>)
         .map_err(|e| e.to_string())?
     } else {
-        build_provider(&provider_config(settings))?
+        build_provider(&provider_config(&draft))?
     };
     Ok(Box::pin(async move {
         provider.list_models().await.map_err(|e| e.to_string())

@@ -24,3 +24,6 @@ apps/story-nsh/target/
 # `nsh test` runs the app from this checkout with the repo as its data root
 /settings.json
 /library.json
+
+# Sign in with ChatGPT credentials when the checkout itself is the data root
+/chatgpt/

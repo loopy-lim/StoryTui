@@ -35,6 +35,7 @@ pub fn record_provider_failure(
         ProviderError::Cancelled => "cancelled",
         ProviderError::UnsupportedCapability(_) => "unsupported_capability",
         ProviderError::InvalidGeneration(_) => "invalid_generation",
+        ProviderError::Quota { .. } => "quota",
     };
     let event = Event {
         at: story_model::chrono::Utc::now().to_rfc3339(),

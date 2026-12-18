@@ -542,7 +542,7 @@ async fn turn_stream_surfaces_only_narration_and_commits_the_strict_parse() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn response_failed_surfaces_as_unavailable_with_the_plan_code() {
+async fn plan_refusals_surface_as_quota_not_connection_trouble() {
     for code in [
         "subscription_sharing_usage_limit_exceeded",
         "subscription_sharing_usage_unavailable",
@@ -556,10 +556,7 @@ async fn response_failed_surfaces_as_unavailable_with_the_plan_code() {
             .write_stream(writer_request(), tx, CancellationToken::new())
             .await
             .expect_err("a failed response must error");
-        assert_eq!(
-            error,
-            ProviderError::Unavailable(format!("response.failed:{code}"))
-        );
+        assert_eq!(error, ProviderError::Quota { scope: code.into() });
         assert_eq!(
             server.received_requests().await.expect("recorded").len(),
             1,

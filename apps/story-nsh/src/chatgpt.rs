@@ -1,18 +1,28 @@
 //! The ChatGPT connection behind the `chatgpt` story engine: what the
-//! settings screen shows, the browser sign-in flow, and the token source the
-//! Responses provider polls.
+//! settings screen shows, the browser sign-in flow, and the one token source
+//! every Responses provider in this process shares.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, OnceLock, PoisonError},
+    time::Duration,
+};
 
 use nsh_core::prelude::*;
 use serde::Serialize;
 use story_provider::{
     ChatgptCredentials, ChatgptOAuthEndpoints, ChatgptRegistration, ChatgptTokenSource, OAuthError,
-    PendingAuth, bind_callback, exchange_code, load_or_create_host_id, registration_from_callback,
-    wait_for_callback,
+    PendingAuth, bind_callback, exchange_code, invalidate_authorizations, load_or_create_host_id,
+    registration_from_callback, wait_for_callback, with_authorizations,
 };
 
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Opens the browser on the authorize URL; answers whether it did. The
+/// platform opener is not `Send`, so callers run it where they were spawned.
+pub type UrlOpener = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool>>> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +34,8 @@ pub enum Status {
     Error,
 }
 
+/// What the settings screen shows. `url` is only set when the browser could
+/// not be opened, so the authorize URL never reaches the UI otherwise.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Connection {
     pub status: Status,
@@ -47,28 +59,48 @@ fn connected(credentials: &ChatgptCredentials) -> Connection {
     }
 }
 
-#[doc(hidden)]
-pub fn client_path_for_tests() -> PathBuf {
-    crate::dirs::chatgpt_client_path()
-}
-
 pub fn credentials() -> Option<ChatgptCredentials> {
     ChatgptCredentials::load(&crate::dirs::chatgpt_auth_path())
 }
 
-pub fn token_source(credentials: ChatgptCredentials) -> ChatgptTokenSource {
-    ChatgptTokenSource::new(
+type SharedSource = Option<(u64, ChatgptTokenSource)>;
+static SOURCE: OnceLock<std::sync::RwLock<SharedSource>> = OnceLock::new();
+
+/// Every provider (the live session and model discovery) draws from one
+/// credential record, so a rotated refresh token is never missed by a copy.
+/// The record is rebuilt whenever the authorization epoch moves on.
+pub fn shared_token_source(credentials: ChatgptCredentials) -> ChatgptTokenSource {
+    let slot = SOURCE.get_or_init(|| std::sync::RwLock::new(None));
+    let epoch = story_provider::auth_epoch();
+    if let Some((created, source)) = slot.read().unwrap_or_else(PoisonError::into_inner).as_ref()
+        && *created == epoch
+    {
+        return source.clone();
+    }
+    let source = ChatgptTokenSource::new(
         credentials,
         crate::dirs::chatgpt_auth_path(),
         ChatgptOAuthEndpoints::default(),
         reqwest::Client::new(),
-    )
+    );
+    *slot.write().unwrap_or_else(PoisonError::into_inner) = Some((epoch, source.clone()));
+    source
 }
 
 /// Forgets the tokens but keeps the host id and the issued client, so the
 /// next sign-in reauthorizes the same registration instead of adding another.
-pub fn sign_out() -> Result<(), String> {
-    match std::fs::remove_file(crate::dirs::chatgpt_auth_path()) {
+/// Retires every live token source first; a refresh that started earlier
+/// waits for this and then finds itself revoked.
+pub async fn sign_out() -> Result<(), String> {
+    let removed = with_authorizations(|| {
+        invalidate_authorizations();
+        std::fs::remove_file(crate::dirs::chatgpt_auth_path())
+    })
+    .await;
+    if let Some(slot) = SOURCE.get() {
+        *slot.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+    match removed {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("로그인 정보를 지우지 못했어요: {e}")),
@@ -77,18 +109,26 @@ pub fn sign_out() -> Result<(), String> {
 
 /// Runs the browser sign-in end to end, reporting progress on `view`.
 pub async fn sign_in(view: Signal<Connection>) {
-    sign_in_with(&ChatgptOAuthEndpoints::default(), move |connection| {
-        view.set(connection);
-    })
+    let opener: UrlOpener =
+        Arc::new(|url| Box::pin(async move { nsh_core::element::open_url(url).await }));
+    sign_in_with(
+        &ChatgptOAuthEndpoints::default(),
+        move |connection| view.set(connection),
+        opener,
+    )
     .await;
 }
 
-/// Binds the loopback callback, hands the authorize URL to `progress`, waits
-/// for the browser, then registers the client and stores the credentials.
+/// Binds the loopback callback, opens the browser on the authorize URL, waits
+/// for the callback, then registers the client and stores the credentials.
 /// Every step reports through `progress`; the last report is `connected` or
 /// `error`.
-pub async fn sign_in_with(endpoints: &ChatgptOAuthEndpoints, progress: impl Fn(Connection) + Sync) {
-    let outcome = run_sign_in(endpoints, &progress).await;
+pub async fn sign_in_with(
+    endpoints: &ChatgptOAuthEndpoints,
+    progress: impl Fn(Connection) + Sync,
+    open_url: UrlOpener,
+) {
+    let outcome = run_sign_in(endpoints, &progress, &open_url).await;
     let next = match outcome {
         Ok(credentials) => connected(&credentials),
         Err(error) => Connection {
@@ -103,6 +143,7 @@ pub async fn sign_in_with(endpoints: &ChatgptOAuthEndpoints, progress: impl Fn(C
 async fn run_sign_in(
     endpoints: &ChatgptOAuthEndpoints,
     progress: &(impl Fn(Connection) + Sync),
+    open_url: &UrlOpener,
 ) -> Result<ChatgptCredentials, String> {
     let host_id = load_or_create_host_id(&crate::dirs::chatgpt_host_path())
         .map_err(|e| format!("기기 ID를 저장하지 못했어요: {e}"))?;
@@ -113,9 +154,10 @@ async fn run_sign_in(
         .map_err(|e| format!("로그인 응답을 기다릴 수 없어요: {e}"))?;
     let pending = PendingAuth::new(port);
     let url = pending.authorize_url(&host_id, saved.as_ref(), previous.as_ref(), endpoints);
+    let opened = open_url(url.clone()).await;
     progress(Connection {
         status: Status::Pending,
-        url: Some(url),
+        url: (!opened).then_some(url),
         ..Default::default()
     });
     let callback = wait_for_callback(listener, &pending, SIGN_IN_TIMEOUT)
@@ -135,46 +177,67 @@ async fn run_sign_in(
     )
     .await
     .map_err(describe)?;
-    credentials
-        .save(&crate::dirs::chatgpt_auth_path())
-        .map_err(|e| format!("로그인 정보를 저장하지 못했어요: {e}"))?;
+    with_authorizations(|| {
+        // A new login retires every token source of the previous session.
+        invalidate_authorizations();
+        credentials
+            .save(&crate::dirs::chatgpt_auth_path())
+            .map_err(|e| format!("로그인 정보를 저장하지 못했어요: {e}"))
+    })
+    .await?;
     Ok(credentials)
 }
 
 fn describe(error: OAuthError) -> String {
     match error {
-        OAuthError::Network(_) => "OpenAI에 연결하지 못했어요. 네트워크를 확인하고 다시 시도하세요.".into(),
+        OAuthError::Network(_) => {
+            "OpenAI에 연결하지 못했어요. 네트워크를 확인하고 다시 시도하세요.".into()
+        }
         OAuthError::Timeout => "로그인이 시간 안에 끝나지 않았어요. 다시 시도하세요.".into(),
         OAuthError::Denied(_) => {
             "ChatGPT 플랜 사용이 허용되지 않았어요. 다시 시도하고 'Use your ChatGPT plan'을 허용하세요.".into()
         }
-        OAuthError::StateMismatch => "로그인 응답이 올바르지 않아요. 다시 시도하세요.".into(),
-        OAuthError::Identity(detail) => format!("계정을 확인하지 못했어요: {detail}"),
+        OAuthError::Revoked => "로그인이 해제되었어요. 다시 로그인하세요.".into(),
+        OAuthError::PlanWithdrawn => {
+            "ChatGPT 플랜 사용이 더 이상 허용되지 않아요. ChatGPT 설정의 사용량에서 다시 허용하세요.".into()
+        }
+        OAuthError::Identity(detail) => format!("계정을 확인하지 못했어요: {}", brief(&detail)),
         OAuthError::Protocol(detail) if detail.contains("invalid_grant") => {
             "인증 코드가 만료되었어요. 다시 시도하세요.".into()
         }
         OAuthError::Protocol(detail) if detail.contains("registration incomplete") => {
             "등록이 완료되지 않았어요. 다시 시도하세요.".into()
         }
-        OAuthError::Protocol(detail) => format!("로그인을 처리하지 못했어요: {detail}"),
+        OAuthError::Protocol(detail) => format!("로그인을 처리하지 못했어요: {}", brief(&detail)),
         OAuthError::Io(e) => format!("로그인 정보를 다루지 못했어요: {e}"),
     }
+}
+
+/// One line, at most 160 chars: server bodies never reach the screen whole.
+fn brief(text: &str) -> String {
+    let mut line: String = text
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.chars().count() > 160 {
+        line = line.chars().take(160).collect();
+    }
+    line
+}
+
+#[doc(hidden)]
+pub fn client_path_for_tests() -> PathBuf {
+    crate::dirs::chatgpt_client_path()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn connection_reflects_stored_credentials_and_sign_out_keeps_registration() {
-        let root = tempfile::tempdir().unwrap();
-        crate::dirs::set_root_override(root.path().to_owned());
-        let chatgpt: crate::settings::Settings =
-            serde_json::from_str(r#"{"mode":"chatgpt"}"#).unwrap();
-        assert_eq!(current().status, Status::None);
-        let missing = crate::settings::build_engine(&chatgpt).err().unwrap();
-        assert!(missing.contains("로그인"), "{missing}");
-        let mut credentials = ChatgptCredentials {
+    fn test_credentials() -> ChatgptCredentials {
+        ChatgptCredentials {
             email: Some("me@example.com".into()),
             issuer: "https://auth.openai.com".into(),
             subject: "s".into(),
@@ -187,7 +250,19 @@ mod tests {
             expires_at: i64::MAX,
             scopes: vec!["openid".into()],
             saved_at: 0,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_reflects_stored_credentials_and_sign_out_keeps_registration() {
+        let root = tempfile::tempdir().unwrap();
+        crate::dirs::set_root_override(root.path().to_owned());
+        let chatgpt: crate::settings::Settings =
+            serde_json::from_str(r#"{"mode":"chatgpt"}"#).unwrap();
+        assert_eq!(current().status, Status::None);
+        let missing = crate::settings::build_engine(&chatgpt).err().unwrap();
+        assert!(missing.contains("로그인"), "{missing}");
+        let mut credentials = test_credentials();
         credentials.save(&crate::dirs::chatgpt_auth_path()).unwrap();
         credentials
             .registration()
@@ -207,31 +282,48 @@ mod tests {
         assert!(no_model.contains("모델을 선택"), "{no_model}");
         let chosen: crate::settings::Settings =
             serde_json::from_str(r#"{"mode":"chatgpt","chatgpt_model":"gpt-x"}"#).unwrap();
-        assert_eq!(
-            crate::settings::build_engine(&chosen).ok().unwrap().id(),
-            "openai-responses"
-        );
-        sign_out().unwrap();
+        let provider = crate::settings::build_engine(&chosen).ok().unwrap();
+        assert_eq!(provider.id(), "openai-responses");
+        let before = shared_token_source(credentials.clone());
+        sign_out().await.unwrap();
         assert_eq!(current().status, Status::None);
+        assert!(matches!(
+            before.access_token().await,
+            Err(OAuthError::Revoked)
+        ));
+        // A later login lives in a new source; the retired one stays revoked.
+        credentials.save(&crate::dirs::chatgpt_auth_path()).unwrap();
+        let after = shared_token_source(credentials.clone());
+        assert_eq!(after.access_token().await.unwrap(), "at");
+        assert!(matches!(
+            before.access_token().await,
+            Err(OAuthError::Revoked)
+        ));
+        sign_out().await.unwrap();
         assert!(
             crate::settings::build_engine(&chosen)
                 .err()
                 .unwrap()
                 .contains("로그인")
         );
-        assert!(ChatgptRegistration::load(&crate::dirs::chatgpt_client_path()).is_some());
-        sign_out().unwrap();
+        assert!(ChatgptRegistration::load(&client_path_for_tests()).is_some());
+        sign_out().await.unwrap();
     }
 
     #[test]
-    fn protocol_errors_read_as_korean_guidance() {
-        let denied = describe(OAuthError::Protocol(
+    fn protocol_errors_read_as_brief_korean_guidance() {
+        let expired = describe(OAuthError::Protocol(
             "token endpoint HTTP 400: {\"error\":\"invalid_grant\"}".into(),
         ));
-        assert!(denied.contains("만료"), "{denied}");
+        assert!(expired.contains("만료"), "{expired}");
         let mismatch = describe(OAuthError::Protocol(
-            "callback client_id does not match the selected account's registration".into(),
+            "callback client_id does not match\nthe selected account's registration".into(),
         ));
-        assert!(mismatch.contains("client_id"), "{mismatch}");
+        assert!(
+            mismatch.contains("client_id") && !mismatch.contains('\n'),
+            "{mismatch}"
+        );
+        assert!(describe(OAuthError::Revoked).contains("해제"));
+        assert_eq!(brief(&"x".repeat(200)).chars().count(), 160);
     }
 }
